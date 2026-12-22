@@ -1,0 +1,176 @@
+# Fear & Hunger for the R36S (ArkOS)
+
+A port of Fear & Hunger (RPG Maker MV) to the R36S handheld running ArkOS. The game
+runs on NW.js inside PortMaster's Weston runtime, with an engine layer tuned for the
+R36S's RK3326 chip and 1 GB of RAM.
+
+It is based on omka-1337's
+[FearAndHunger-PortMaster](https://github.com/omka-1337/FearAndHunger-PortMaster) (MIT),
+which targets ROCKNIX. This version adds what ArkOS needs (a newer glibc, Weston, the
+Mali GPU driver) and a long list of speed and memory fixes.
+
+> [!IMPORTANT]
+> Fear & Hunger is a paid game by Miro Haverinen. Nothing of it is in this repository:
+> you build the port from your own copy of the game (Steam or itch.io).
+
+## Status
+
+Tested on an R36S with ArkOS4Clone 20261126. Other RK3326 handhelds on ArkOS may work,
+but have not been tried.
+
+Frame rate on the device's screen (the target is 30):
+
+- Most maps: 28–32 fps.
+- A busy dungeon map with 350 events: 23–29 fps (the original port: 9–16).
+- The largest maps (about 390 events) and fights: about 22 fps. Still being worked on.
+- Menus: 35–48 fps.
+
+Measured over a 50-minute session, with the CPU slowed down by heat for most of it.
+
+## What you need
+
+- **The handheld:** an R36S with ArkOS and PortMaster (ArkOS comes with it). The port
+  uses PortMaster's Weston runtime, `weston_pkg_0.2`. The launcher downloads it at the
+  first start if the handheld is on Wi-Fi; otherwise install it in PortMaster under
+  Options → Runtime Manager.
+- **A Mac or a Linux PC** (on Windows, use WSL) with `curl`, `ar`, `tar`, `gzip`,
+  `python3` and `ffmpeg`. On a Mac: `xcode-select --install` and `brew install ffmpeg`.
+- **Your copy of the game:** the folder that contains `www/`. On Steam: right-click the
+  game → Manage → Browse local files.
+- **Space:** about 2 GB free on the PC while building, 1.1 GB on the card.
+
+## Build
+
+Download this repository (Code → Download ZIP, then unzip) or clone it. In a terminal,
+in the repository's folder:
+
+```sh
+bash prepare_fh_arkos.sh "/path/to/Fear & Hunger"
+```
+
+The script:
+
+1. Copies the port's files from this repository.
+2. Downloads NW.js 0.117.0 (about 120 MB) and the libraries it needs from Debian 12.
+   Each download is checked against its published checksum.
+3. Copies your `www/` and decrypts the images and audio.
+4. Converts the music to mono, which saves a lot of memory.
+
+The result is in `ports_out/`. Your game folder is not changed.
+
+## Install
+
+1. Copy `ports_out/Fear & Hunger.sh` and the folder `ports_out/fearandhunger/` into the
+   `ports` folder where your games are: `roms/ports`, or `roms2/ports` if the games are on
+   a second card. On a PC, the games card shows up as `EASYROMS`.
+2. Restart EmulationStation (Start → Quit → Restart EmulationStation) so that Ports
+   lists the game.
+3. Start Fear & Hunger from Ports.
+
+Saves are in `fearandhunger/www/save` and work with the PC version in both directions.
+As in the game, you save at beds.
+
+### Updating
+
+For a newer version of this repository you don't need to build again. Copy
+`Fear & Hunger.sh` and the `fearandhunger` folder **from the repository** (not from
+`ports_out`) over the ones on the card. The repository's folder holds only the small
+files, so NW.js, the libraries, the game and your saves stay as they are.
+`settings.txt` is replaced too, so note any changes you made to it first.
+
+## Controls
+
+| Button | Does |
+|---|---|
+| D-pad, left stick | Move, choose |
+| A | Confirm, talk, interact |
+| B | Cancel, open the menu |
+| Y | Dash |
+| X | Delete a letter on the name entry screen |
+| L1 / R1, L2 / R2 | Page up / down in long lists |
+| Start, Select | Open the menu |
+| Select + Start | Quit |
+
+The mapping is in `fearandhunger/fearandhunger.gptk`.
+
+## What the port changes
+
+Nothing in your game files is edited. `patch.js` changes the engine as it runs. Every
+change has a switch in `fearandhunger/settings.txt` that puts the game's own behaviour
+back. The file has one `KEY=VALUE` per line, and it explains each one.
+
+| Change | Switch back |
+|---|---|
+| Events far off the screen skip their logic and their sprites | `FNH_CULL=0` |
+| Event pages are refreshed at most every 250 ms (an event about to start is always up to date) | `FNH_REFRESH_MS=0` |
+| Event scripts whose run would change nothing are skipped | `FNH_EVENT_OPT=0` |
+| The light mask is drawn only for frames that are shown; the lighting plugin's text parsing is cached | `FNH_LIGHT_OPT=0` |
+| Window backgrounds are painted once and shared | `FNH_WINDOW_OPT=0` |
+| The tilemap uses 2 textures instead of 4; the last scene's textures are released when a new scene starts | `FNH_MEM_OPT=0` |
+| Unused textures are dropped after 120 frames instead of 600 | `FNH_TEXTURE_GC=600` |
+| Faster save compression and backup | `FNH_FAST_SAVE=0` |
+| Saving and loading no longer slow the game down. The game's own save code left it running at half speed after every save and load. Save files stay byte-for-byte the same | `FNH_SAVE_OBJECTS=0` |
+| Frames in which no game step ran are not drawn | `FNH_RENDER_IDLE=1` |
+| At most 2 game steps per drawn frame, so below 30 fps the game slows down slightly instead of jumping | `FNH_MAX_STEPS=0` |
+| Fullscreen shader filters off | `FNH_FILTERS=99` |
+| Fog layers off | `FNH_FOG=99` (all), `FNH_FOG=1` (one layer) |
+| Audio decoded at 22 kHz | `FNH_AUDIO_HZ=0` |
+
+Also in `settings.txt`, off by default: `FNH_SKIP_VIDEO=1` skips the 33-second intro
+video, and `FNH_AUDIO_LATENCY=playback` uses a larger audio buffer if the sound crackles.
+
+Outside `patch.js`:
+
+- **`package.json`**: the JavaScript engine compiles the game's busiest code sooner, sets
+  memory limits, and turns off Chromium's background services.
+- **`gl_args.txt`**: draws through OpenGL ES, synced to the screen.
+- **The launcher, `Fear & Hunger.sh`**, does the following while the game runs; all of
+  it is undone at exit:
+  - Adds 1 GB of compressed swap in RAM (zram).
+  - Sets the CPU, GPU and memory clocks to performance.
+  - Runs the game at a higher priority.
+  - Stops Chromium's unused AI model service, which would otherwise hold 70 MB.
+
+## Logs and problems
+
+Each start overwrites three logs in `fearandhunger/`:
+
+- `log.txt`: the launcher and the engine.
+- `log-game.txt`: frame timings every 10 s.
+- `log-sys.txt`: temperature, clocks and memory every 2 s.
+
+The last two are for measuring. To turn them off, delete the line `FNH_FRAMEPROF=1` from
+`settings.txt` and add `FNH_SYSMON=0`. If you report a problem, attach all three, copied
+right after the session.
+
+| You see | What to do |
+|---|---|
+| Black screen, then back to Ports | Read the end of `log.txt`; it says why |
+| "Westonpack runtime missing" | PortMaster → Options → Runtime Manager → `weston_pkg_0.2` |
+| "Game files missing" | `www/` is not in `ports/fearandhunger/` |
+| "NW.js missing" or "glibc missing" | The build did not finish: run the script again, then copy again |
+| "Missing libraries: …" | Please report the list |
+| Back to Ports at once, and `log.txt` has no Chromium lines after "starting weston" | A file in `nwjs/` was damaged on the card. This happened once in testing, after the card was removed without ejecting. Copy `nwjs/` from `ports_out` again |
+
+## Known issues
+
+- The largest maps and fights run at about 22 fps.
+- The handheld heats up to 80–85 °C and slows its CPU down after a few minutes of play.
+- In long sessions (45 minutes or more), memory fills up and the game can start to
+  stutter. Quitting and starting again fixes it.
+- The first seconds after loading a save are slower, while the JavaScript engine warms
+  up.
+- `FNH_RENDER_SCALE` below 1 cuts off part of the name entry window.
+
+## Credits and licence
+
+- Fear & Hunger by Miro Haverinen.
+- The original port: [FearAndHunger-PortMaster](https://github.com/omka-1337/FearAndHunger-PortMaster)
+  by omka-1337. Its copyright notice is kept in `LICENSE`.
+- NW.js, PortMaster (its Weston runtime and gptokeyb) and Debian.
+
+The port's own files are MIT, see `LICENSE`. The licences of everything the build
+downloads are in `fearandhunger/licenses/README.txt`.
+
+Like the original port, this port's code was written with an AI assistant (Claude)
+and tested on a real R36S.

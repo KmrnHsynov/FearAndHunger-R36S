@@ -1,0 +1,20 @@
+These are the libraries NW.js needs and ArkOS does not ship.
+
+Chromium links against a desktop system: X11, NSS, ATK, AT-SPI, CUPS, GBM and
+xkbcommon, plus what those pull in. The port carries them and their dependencies.
+
+They are stock Debian bookworm arm64 binaries, unmodified, listed with their
+source packages in MANIFEST.txt. prepare_fh_arkos.sh downloads them and builds
+this folder.
+
+Libraries the firmware does have are deliberately not carried: glib, gobject,
+gio, cairo, pango, dbus, expat, udev and alsa stay the system's own.
+
+libgbm, libdrm and libwayland-server are here only for firmware without them. On
+ArkOS the GPU driver is the Mali blob, and Debian's Mesa libgbm cannot talk to
+it: Chromium's GPU process fails and the game falls back to drawing in software.
+So wherever the firmware has its own copy, the launcher renames these three to
+*.bundled at start, and the firmware's are loaded instead.
+
+If the launcher reports a missing library on your device ("Missing libraries" in
+log.txt), please report the list.

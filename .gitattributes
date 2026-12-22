@@ -1,0 +1,3 @@
+# The handheld runs these files with bash and Linux tools, so they keep Unix line
+# endings even when the repository is checked out on Windows.
+* text=auto eol=lf

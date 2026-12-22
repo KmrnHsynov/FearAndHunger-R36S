@@ -1,0 +1,28 @@
+# The game. It is a paid title: everyone builds the port from their own copy.
+www/
+fearandhunger/www/
+
+# Downloaded by prepare_fh_arkos.sh. NW.js's libnw.so alone is about 300 MB,
+# past GitHub's 100 MB file limit.
+fearandhunger/nwjs/
+fearandhunger/glibc/
+fearandhunger/libs.aarch64/
+
+# Build output
+ports_out/
+*.zip
+
+# Written on the device while playing
+fearandhunger/log.txt
+fearandhunger/log-game.txt
+fearandhunger/log-sys.txt
+*.rpgsave
+
+# Backups and system files
+*.prev
+*.prev[0-9]
+*.orig
+*.bundled
+.DS_Store
+._*
+__pycache__/

@@ -1,0 +1,38 @@
+# Fear & Hunger tuning for the R36S (RK3326). One FNH_ setting per line, as
+# KEY=VALUE; anything after the value is a comment. Meanings are in patch.js.
+# Delete a line to get the port's default.
+
+# Off-screen events: 1 skips their logic, 2 also skips their sprites (a character
+# walked towards can appear a little late).
+FNH_CULL=2
+# Smallest gap in ms between two full event page refreshes; 0 refreshes as MV does.
+# An event that is about to start is always brought up to date first.
+FNH_REFRESH_MS=250
+# Fog layers per map (default 99 = all). Each layer is a full screen of additive
+# blending; 46 maps carry three. 1 keeps some atmosphere at a third of the cost.
+FNH_FOG=0
+# Render resolution as a fraction of 816x624. Below 1 clips the name entry window.
+FNH_RENDER_SCALE=1
+# Most logic steps per drawn frame. 0 leaves the game's own catch-up loop alone.
+FNH_MAX_STEPS=2
+# Frame timing in log-game.txt every 10 s. Measuring only: remove this line once
+# the numbers are in.
+FNH_FRAMEPROF=1
+# The handheld's side (screen updates, temperature, throttling, memory) every 2 s
+# in log-sys.txt, also measuring only. To turn it off, delete the "# " in front:
+# FNH_SYSMON=0
+
+# Try later, one at a time (delete the "# " in front):
+# FNH_LIGHT_SCALE=0.5         light mask at half resolution, softer light edges
+# FNH_AUDIO_LATENCY=playback  larger audio buffer, if sound crackles
+# FNH_SKIP_VIDEO=1            skip the 33 s intro video
+#
+# This port's own changes, each with a switch back to the game as shipped:
+# FNH_LIGHT_OPT=0             light mask redrawn on every logic step
+# FNH_EVENT_OPT=0             event scripts run in full on every logic step
+# FNH_WINDOW_OPT=0            window backgrounds repainted at every change
+# FNH_MEM_OPT=0               four tilemap textures, last scene's textures kept until idle
+# FNH_TEXTURE_GC=600          textures kept 600 drawn frames after last use (port default 120)
+# FNH_FAST_SAVE=0             MV's own save compression and backup
+# FNH_SAVE_OBJECTS=0          MV's own save/load encoding (slows the game after every save and load)
+# FNH_RENDER_IDLE=1           draw frames in which no logic step ran
