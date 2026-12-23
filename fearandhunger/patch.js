@@ -36,8 +36,11 @@
         audioHz:     parseInt(process.env.FNH_AUDIO_HZ || '22050', 10),
         // ImageCache limit in megapixels. The game ships 10 (40 MB of RGBA). Cutting
         // this to save memory backfires: every eviction is a fresh read from the SD
-        // card, and the card is far more expensive than the RAM saved.
-        cacheMp:     parseFloat(process.env.FNH_CACHE_MP || '12'),
+        // card, and the card is far more expensive than the RAM saved. 24 holds a
+        // fight's party sheets (2074x1382 each) and the map's tilesets at once, so the
+        // way back from a fight reads nothing again: five fights on map 31 loaded 41
+        // files instead of 62, for about 35 MB more at the low point.
+        cacheMp:     parseFloat(process.env.FNH_CACHE_MP || '24'),
         // The intro is 33s of 816x624 VP9, decoded in software on these devices.
         skipVideo:   process.env.FNH_SKIP_VIDEO === '1',
         // Reload at the title screen if the GPU context dies, instead of drawing garbage.
@@ -100,6 +103,19 @@
         // own leaves them slow to read after every save and load (installFastJsonEx).
         // Same save files. 0 puts MV's own back.
         saveObjects: process.env.FNH_SAVE_OBJECTS !== '0',
+        // Big pictures decoded on Chromium's worker threads while a scene is built,
+        // instead of on the game's thread at their first draw (section 4f). The same
+        // textures. 0 decodes them the usual way.
+        decode:      process.env.FNH_DECODE !== '0',
+        // Text widths and window colours worked out once, and blank enemy select
+        // windows cleared once rather than every frame (section 7). Same pixels.
+        textOpt:     process.env.FNH_TEXT_OPT !== '0',
+        // Sound effects decoded once and kept in memory (section 7b). Same sound,
+        // without the file read and decode before each play.
+        seCache:     process.env.FNH_SE_CACHE !== '0',
+        // The game's extra keys on the handheld's buttons (section 8). 0 leaves X as the
+        // name entry screen's delete key only, and R2 without a use.
+        buttons:     process.env.FNH_BUTTONS !== '0',
         // TerraxLighting work that changes nothing on screen (section 6). 0 leaves the
         // plugin exactly as shipped.
         eventOpt:    process.env.FNH_EVENT_OPT !== '0',
@@ -580,6 +596,7 @@
         if (CFG.eventOpt) installEventWork();
         if (CFG.windowOpt) installWindowParts();
         if (CFG.memOpt) { installTilemapTextures(); installSceneCleanup(); }
+        if (CFG.decode) installImageDecode();
 
         if (CFG.verbose) {
             var frames = 0, worst = 0, last = performance.now(), lastReport = last;
@@ -925,6 +942,9 @@
 
         if (CFG.lightOpt) installLightmaskWork();
         if (CFG.eventOpt) installMetaNames();
+        if (CFG.textOpt) installTextWork();
+        if (CFG.seCache) installSeCache();
+        if (CFG.buttons) installButtons();
 
         if (process.env.FNH_FRAMEPROF === '1') installFrameProfiler();
     });
@@ -1538,12 +1558,16 @@
     // V8 is in no hurry to do because the canvas looks small to it. On this board
     // the overlap pushed the game into swap for 10-15 s at every fight. So a few
     // frames into each new scene, every texture the new scene has not drawn is
-    // dropped (anything drawn later is uploaded again then, as PIXI does anyway),
-    // and the garbage collector runs once. Menus are left out, and so is the map
-    // coming back from one: little is freed then, and on the device the collection
-    // alone held the screen 0.3-0.6 s each time a menu was closed. The load screen
-    // counts as a way in, not a menu: a loaded save leaves the title's pictures and
-    // the save's own garbage behind. (The save screen still counts as a menu.) Part of FNH_MEM_OPT.
+    // dropped (anything drawn later is uploaded again then, as PIXI does anyway).
+    // Menus are left out, and so is the map coming back from one: little is freed
+    // then. The load screen counts as a way in, not a menu: a loaded save leaves the
+    // title's pictures behind. (The save screen still counts as a menu.) Part of
+    // FNH_MEM_OPT.
+    // This used to run the garbage collector once as well. On the device that held
+    // the screen 0.3-0.95 s at every fight start and every return to the map, and
+    // five fights without it ended with the same memory (avail 272 MB against 268,
+    // GPU 200 MB against 199, less in swap), so V8 and Blink were collecting the
+    // canvases in time on their own.
     //-------------------------------------------------------------------------
     function installSceneCleanup() {
         if (typeof SceneManager === 'undefined' || !SceneManager.onSceneStart || !Graphics.render) return;
@@ -1577,16 +1601,238 @@
                 gc.maxIdle = gc.count - startCount - 1;
                 try { gc.run(); } finally { gc.maxIdle = idle; }
                 var after = tm && tm._managedTextures ? tm._managedTextures.length : 0;
-                var t1 = performance.now();
-                if (typeof window.gc === 'function') window.gc();
                 if (CFG.verbose || process.env.FNH_FRAMEPROF === '1') {
                     log('scene start: ' + (before - after) + ' of ' + before + ' textures let go (' +
-                        (t1 - t0).toFixed(0) + ' ms), garbage collected (' + (performance.now() - t1).toFixed(0) + ' ms)');
+                        (performance.now() - t0).toFixed(0) + ' ms)');
                 }
             }
             return r;
         };
-        log('scene changes: the last scene\'s textures let go, garbage collected once');
+        log('scene changes: the last scene\'s textures let go');
+    }
+
+    //-------------------------------------------------------------------------
+    // 4f. Decoding big pictures off the game's thread
+    //
+    // WebGL takes a picture as an <img>, and the first time a texture is made from
+    // one Chromium decodes the PNG right there, on the thread that runs the game. On
+    // the device a fight's two 2074x1382 battler sheets took 0.24-0.64 s each that
+    // way and its two backgrounds 0.07 s each, all in the fight's first frame; back
+    // on the map its tilesets and characters went the same way (their textures are
+    // let go during the fight, 4e). createImageBitmap on the file's bytes decodes on
+    // Chromium's worker threads instead, while the scene is still being built.
+    //
+    // So while a scene is being built (not a menu, not the map coming back from one),
+    // each picture of 256x256 or more it asks for whose texture is not on the GPU is
+    // decoded in the background. The scene starts when those are done, or after 2 s
+    // at most, and the screen stays on its last frame meanwhile rather than showing
+    // the loading picture. The texture is then made from the decoded copy, and the
+    // copy is let go at once; one that no texture asked for goes after 5 s. A
+    // decoded battler sheet uploaded in 44-57 ms, and over five fights the uploads
+    // took 7.5 s instead of 14.3 s. The texture is the same byte for byte (read back
+    // and compared on the device). The decoded copy is used only for what it can
+    // stand in for exactly: a plain PNG under www/, uploaded as RGBA bytes with
+    // premultiplied alpha, no flip and the browser's own colour handling, which is
+    // how PIXI and the tilemap upload pictures. Anything else goes the usual way.
+    // FNH_DECODE=0 turns this off.
+    //-------------------------------------------------------------------------
+    function installImageDecode() {
+        if (typeof createImageBitmap !== 'function' || typeof WebGLRenderingContext === 'undefined' ||
+                typeof Bitmap === 'undefined' || !Bitmap.prototype._onLoad || typeof ImageManager === 'undefined' ||
+                !ImageManager.loadBitmap || typeof Scene_Base === 'undefined' || typeof SceneManager === 'undefined') return;
+        var fs = require('fs'), path = require('path');
+        var ROOT = process.cwd();
+        var MIN_PIXELS = 256 * 256, WAIT_MS = 2000, KEEP_MS = 5000;
+        var RGBA = 0x1908, UNSIGNED_BYTE = 0x1401, FLIP_Y = 0x9240, PREMULTIPLY = 0x9241,
+            COLORSPACE = 0x9243, BROWSER_DEFAULT = 0x9244;
+        var ready = new WeakMap();      // img -> { img, src, bitmap, at }
+        var asked = new WeakMap();      // img -> src being decoded or waiting to be used
+        var live = [];                  // the entries in ready, oldest first
+        var pending = 0, waitSince = 0, holdSince = 0, holding = false;
+        var stats = { made: 0, used: 0, unused: 0, failed: 0, waits: 0, waitMs: 0 }, logged = '';
+
+        var fileOf = function (src) {
+            if (!/\.png$/i.test(src)) return null;
+            var m = /^file:\/\/(\/.*)$/i.exec(src);
+            if (m) return decodeURIComponent(m[1]);
+            m = /^[a-z][a-z0-9+.-]*:\/\/[^\/]*\/(.*)$/i.exec(src);
+            return m && /^www\//.test(m[1]) ? path.join(ROOT, decodeURIComponent(m[1])) : null;
+        };
+        var menu = function (cls) {
+            return !!cls && typeof Scene_MenuBase !== 'undefined' &&
+                (cls === Scene_MenuBase || cls.prototype instanceof Scene_MenuBase);
+        };
+        // MV marks the new scene as not started only after its create() has run, so
+        // the scene that has really started is kept here instead.
+        var startedScene = null;
+        var _onSceneStart = SceneManager.onSceneStart;
+        SceneManager.onSceneStart = function () {
+            startedScene = this._scene;
+            return _onSceneStart.apply(this, arguments);
+        };
+        var building = function () {
+            var sc = SceneManager._scene;
+            if (!sc || sc === startedScene || !Graphics.isWebGL()) return false;
+            var prev = SceneManager._previousClass;
+            var load = typeof Scene_Load !== 'undefined' ? Scene_Load : null;
+            var fromMenu = menu(prev) && !(load && (prev === load || prev.prototype instanceof load));
+            return !menu(sc.constructor) && !fromMenu;
+        };
+        var drop = function (e, used) {
+            if (ready.get(e.img) === e) ready.delete(e.img);
+            if (asked.get(e.img) === e.src) asked.delete(e.img);
+            var i = live.indexOf(e);
+            if (i >= 0) live.splice(i, 1);
+            try { e.bitmap.close(); } catch (err) {}
+            if (used) stats.used++; else stats.unused++;
+        };
+        var finish = function (img, src, bitmap) {
+            if (--pending === 0) waitSince = 0;
+            if (!bitmap || img.src !== src || bitmap.width !== img.naturalWidth || bitmap.height !== img.naturalHeight) {
+                if (bitmap) bitmap.close();
+                if (asked.get(img) === src) asked.delete(img);
+                stats.failed++;
+                return;
+            }
+            var e = { img: img, src: src, bitmap: bitmap, at: performance.now() };
+            ready.set(img, e);
+            live.push(e);
+            stats.made++;
+        };
+        var start = function (bmp) {
+            var img = bmp && bmp._image, bt = bmp && bmp._baseTexture, r = Graphics._renderer;
+            if (!(img instanceof HTMLImageElement) || !img.complete || !bt || bt.source !== img) return;
+            if (img.naturalWidth * img.naturalHeight < MIN_PIXELS) return;
+            if (r && bt._glTextures && bt._glTextures[r.CONTEXT_UID]) return;     // already on the GPU
+            var src = img.src;
+            if (asked.get(img) === src) return;
+            var file = fileOf(src);
+            if (!file) return;
+            asked.set(img, src);
+            pending++;
+            fs.readFile(file, function (err, buf) {
+                if (err) return finish(img, src, null);
+                createImageBitmap(new Blob([buf]), { premultiplyAlpha: 'premultiply', colorSpaceConversion: 'default' })
+                    .then(function (bitmap) { finish(img, src, bitmap); }, function () { finish(img, src, null); });
+            });
+        };
+
+        var _loadBitmap = ImageManager.loadBitmap;
+        ImageManager.loadBitmap = function () {
+            var bmp = _loadBitmap.apply(this, arguments);
+            if (bmp && bmp._loadingState === 'loaded' && building()) start(bmp);
+            return bmp;
+        };
+        var _onLoad = Bitmap.prototype._onLoad;
+        Bitmap.prototype._onLoad = function () {
+            var r = _onLoad.apply(this, arguments);
+            if (this._loadingState === 'loaded' && building()) start(this);
+            return r;
+        };
+
+        // A fight's battler pictures are asked for by the sprites' first update, after
+        // the scene has started, too late to be decoded first. While the fight is
+        // built they are asked for here, the same way the sprites will, so that the
+        // ones already loaded can be decoded and any others start loading.
+        var loaded = function (bmp) { if (bmp && bmp._loadingState === 'loaded') start(bmp); };
+        var prefetch = function (sc) {
+            if (sc._fnhPrefetched || typeof Scene_Battle === 'undefined' || !(sc instanceof Scene_Battle)) return;
+            sc._fnhPrefetched = true;
+            try {
+                $gameParty.battleMembers().forEach(function (a) {
+                    if (a.battlerName()) loaded(ImageManager.loadSvActor(a.battlerName()));
+                });
+                $gameTroop.members().forEach(function (e) {
+                    var n = e.battlerName(), hue = e.battlerHue();
+                    if (n) loaded($gameSystem.isSideView() ? ImageManager.loadSvEnemy(n, hue) : ImageManager.loadEnemy(n, hue));
+                });
+            } catch (err) {}
+        };
+
+        var _isReady = Scene_Base.prototype.isReady;
+        Scene_Base.prototype.isReady = function () {
+            if (this === SceneManager._scene && building()) prefetch(this);
+            var r = _isReady.apply(this, arguments);
+            var now = performance.now();
+            holding = false;
+            if (r && pending > 0 && this !== startedScene && (!waitSince || now - waitSince < WAIT_MS)) {
+                if (!waitSince) waitSince = now;
+                if (!holdSince) holdSince = now;
+                holding = true;
+                return false;
+            }
+            if (holdSince) {
+                stats.waits++;
+                stats.waitMs += now - holdSince;
+                holdSince = 0;
+            }
+            return r;
+        };
+        if (Graphics.updateLoading) {
+            var _updateLoading = Graphics.updateLoading;
+            Graphics.updateLoading = function () {
+                if (holding) return;
+                return _updateLoading.apply(this, arguments);
+            };
+        }
+
+        // The upload state the decoded copy can stand in for, per WebGL context.
+        var P = WebGLRenderingContext.prototype;
+        var unpackOk = function (gl) {
+            var u = gl._fnhUnpack;
+            return !!u && u.premultiply && !u.flip && u.colorspace === BROWSER_DEFAULT;
+        };
+        var _pixelStorei = P.pixelStorei;
+        P.pixelStorei = function (pname, param) {
+            var u = this._fnhUnpack || (this._fnhUnpack = { premultiply: false, flip: false, colorspace: BROWSER_DEFAULT });
+            if (pname === PREMULTIPLY) u.premultiply = !!param;
+            else if (pname === FLIP_Y) u.flip = !!param;
+            else if (pname === COLORSPACE) u.colorspace = param;
+            return _pixelStorei.apply(this, arguments);
+        };
+        var take = function (img) {
+            var e = ready.get(img);
+            return e && e.src === img.src ? e : null;
+        };
+        var _texImage2D = P.texImage2D;
+        P.texImage2D = function (target, level, internalformat, format, type, source) {
+            if (arguments.length === 6 && source instanceof HTMLImageElement && internalformat === RGBA &&
+                    format === RGBA && type === UNSIGNED_BYTE && unpackOk(this)) {
+                var e = take(source);
+                if (e) {
+                    try { return _texImage2D.call(this, target, level, internalformat, format, type, e.bitmap); }
+                    finally { drop(e, true); }
+                }
+            }
+            return _texImage2D.apply(this, arguments);
+        };
+        var _texSubImage2D = P.texSubImage2D;
+        P.texSubImage2D = function (target, level, x, y, format, type, source) {
+            if (arguments.length === 7 && source instanceof HTMLImageElement &&
+                    format === RGBA && type === UNSIGNED_BYTE && unpackOk(this)) {
+                var e = take(source);
+                if (e) {
+                    try { return _texSubImage2D.call(this, target, level, x, y, format, type, e.bitmap); }
+                    finally { drop(e, true); }
+                }
+            }
+            return _texSubImage2D.apply(this, arguments);
+        };
+
+        setInterval(function () {
+            var now = performance.now();
+            while (live.length && now - live[0].at > KEEP_MS) drop(live[0], false);
+            if (CFG.verbose || process.env.FNH_FRAMEPROF === '1') {
+                var s = stats.made + ' decoded, ' + stats.used + ' used, ' + stats.unused + ' unused, ' + stats.failed + ' failed; ' +
+                    stats.waits + ' scene starts waited ' + stats.waitMs.toFixed(0) + ' ms in all';
+                if (s !== logged) { logged = s; log('pictures decoded in the background: ' + s); }
+            }
+        }, 1000);
+        if (process.env.FNH_DECODE_DEBUG === '1') {
+            window.__fnhDecode = { peek: function (img) { var e = take(img); return e && e.bitmap; },
+                texImage2D: _texImage2D, texSubImage2D: _texSubImage2D };
+        }
+        log('big pictures decoded in the background while a scene is built');
     }
 
     function installWindowParts() {
@@ -1832,6 +2078,263 @@
             }
             return r;
         };
+    }
+
+    //-------------------------------------------------------------------------
+    // 7. Text in battles and menus
+    //
+    // A profile of five fights on the handheld spent 60% of the battle's logic step
+    // drawing and measuring text. Three parts of that redo work whose answer cannot
+    // have changed, and are done once here:
+    //  - Bitmap.measureTextWidth sets the canvas font, which Chromium parses again,
+    //    and shapes the string, on every call. YEP_BattleEngineCore's enemy select
+    //    windows measure their enemy's name every frame, and the status window
+    //    measures 'HP', '/' and the maximum for every gauge it draws. A width is kept
+    //    per font string and text once the game's font has loaded; the font string is
+    //    the one the call itself would set, YEP_MessageCore's bold included.
+    //  - Window_Base.textColor reads one pixel of the window skin back from its
+    //    canvas for every colour asked for, several per line of text. The skin is a
+    //    picture from the game's files that nothing here draws into, so each pixel is
+    //    read once per skin.
+    //  - In this game the enemy select windows show neither the name nor the select
+    //    box (Show Enemy Name and Show Select Box are false), so their contents are
+    //    blank and stay blank. YEP's updateBattlerName asks for a refresh on every
+    //    frame (an if without braces), and the refresh clears the blank canvas again,
+    //    which also marks it for a fresh upload to the GPU. Each canvas is cleared once.
+    //-------------------------------------------------------------------------
+    function installTextWork() {
+        var done = [];
+        if (typeof Bitmap !== 'undefined' && Bitmap.prototype.measureTextWidth && Bitmap.prototype._makeFontNameText) {
+            var _measure = Bitmap.prototype.measureTextWidth;
+            var widths = new Map(), fontReady = false;
+            // Widths taken with a stand-in font while the game's own is still loading
+            // are never kept, and a font that starts loading later empties the store.
+            if (document.fonts && document.fonts.addEventListener) {
+                document.fonts.addEventListener('loading', function () { fontReady = false; widths.clear(); });
+            }
+            Bitmap.prototype.measureTextWidth = function (text) {
+                if (!fontReady) {
+                    fontReady = typeof Graphics !== 'undefined' && Graphics.isFontLoaded &&
+                        Graphics.isFontLoaded('GameFont') && (!document.fonts || document.fonts.status === 'loaded');
+                    if (!fontReady) return _measure.call(this, text);
+                }
+                var key = this._makeFontNameText() + '\n' + text;
+                var w = widths.get(key);
+                if (w === undefined) {
+                    w = _measure.call(this, text);
+                    if (widths.size >= 5000) widths.clear();
+                    widths.set(key, w);
+                }
+                return w;
+            };
+            done.push('text widths measured once');
+        }
+        if (typeof Window_Base !== 'undefined' &&
+                String(Window_Base.prototype.textColor).indexOf('windowskin.getPixel(px, py)') !== -1) {
+            var _textColor = Window_Base.prototype.textColor;
+            var colors = new WeakMap();     // skin bitmap -> Map('px,py' -> '#rrggbb')
+            Window_Base.prototype.textColor = function (n) {
+                var skin = this.windowskin;
+                if (!skin || skin._loadingState !== 'loaded') return _textColor.call(this, n);
+                var px = 96 + (n % 8) * 12 + 6;
+                var py = 144 + Math.floor(n / 8) * 12 + 6;
+                var map = colors.get(skin);
+                if (!map) colors.set(skin, map = new Map());
+                var key = px + ',' + py, c = map.get(key);
+                if (c === undefined) {
+                    c = skin.getPixel(px, py);
+                    map.set(key, c);
+                }
+                return c;
+            };
+            done.push('window colours read once');
+        }
+        if (typeof Window_EnemyVisualSelect !== 'undefined') {
+            var V = Window_EnemyVisualSelect.prototype, _yepRefresh = V.refresh, _updateRefresh = V.updateRefresh;
+            var src = String(_yepRefresh);
+            if (_updateRefresh && src.indexOf('if (!this._showEnemyName) return;') !== -1 &&
+                    src.indexOf('this.contents.clear();') < src.indexOf('if (!this._showEnemyName) return;')) {
+                V.updateRefresh = function () {
+                    if (this._requestRefresh && !this._showEnemyName && this.refresh === _yepRefresh) {
+                        // All the refresh would do is clear a canvas cleared already.
+                        if (this._fnhBlank === this.contents) return;
+                        this._fnhBlank = this.contents;
+                    }
+                    return _updateRefresh.apply(this, arguments);
+                };
+                done.push('blank enemy select windows cleared once');
+            }
+        }
+        if (done.length) log(done.join(', '));
+    }
+
+    //-------------------------------------------------------------------------
+    // 8. The game's extra keys on the handheld's buttons
+    //
+    // The game wants more keys than a pad's usual four: T lights a torch, Shift held
+    // while choosing heads or tails spends a lucky coin (and shoots the bow, backstabs
+    // and dashes), and C is the phase step skill. fearandhunger.gptk sends the keys;
+    // this decides what the two buttons with no key of their own mean:
+    //  - X sends Backspace, which only the name entry screen used. On the map it
+    //    lights a torch, once per press. At a coin toss it takes the highlighted side
+    //    and holds Shift for the few steps the event needs to see it, so the lucky
+    //    coin takes one button instead of two held together.
+    //  - R2 sends End, which stands in for C. C itself would type a letter on the
+    //    name entry screen.
+    // Quick taps are also no longer lost in slow frames.
+    // The rules stay the game's own: the same common events run, and they check for
+    // the torch, the coin and the skill themselves. Texts that name a key name the
+    // button instead.
+    //-------------------------------------------------------------------------
+    function installButtons() {
+        if (typeof Input === 'undefined' || typeof Scene_Map === 'undefined' ||
+                typeof Window_ChoiceList === 'undefined') return;
+        var TORCH = 5, LUCKY_COIN = 201, HOLD_STEPS = 10, END = 35;
+        var list = typeof Yanfly !== 'undefined' && Yanfly.Param && Yanfly.Param.BCEList || {};
+
+        if (Scene_Map.prototype.updateButtonEvents && list.t > 0) {
+            var _buttonEvents = Scene_Map.prototype.updateButtonEvents;
+            Scene_Map.prototype.updateButtonEvents = function () {
+                if (Input.isTriggered('backspace')) {
+                    if ($gameParty.hasItem($dataItems[TORCH])) $gameTemp.reserveCommonEvent(list.t);
+                    else SoundManager.playBuzzer();
+                    return;
+                }
+                return _buttonEvents.apply(this, arguments);
+            };
+        }
+
+        // A key counts as pressed only if a logic step finds it down, so a tap that
+        // began and ended inside one slow frame was lost. Its release now waits until
+        // one step has seen the press.
+        var held = 0, late = [];
+        var _keyUp = Input._onKeyUp;
+        Input._onKeyUp = function (event) {
+            var key = this.keyMapper[event.keyCode];
+            if (key && this._currentState[key] && !this._previousState[key]) late.push(key);
+            else _keyUp.apply(this, arguments);
+        };
+        var _update = Input.update;
+        Input.update = function () {
+            if (held > 0 && --held === 0) this._currentState.shift = false;
+            var r = _update.apply(this, arguments);
+            while (late.length) this._currentState[late.pop()] = false;
+            return r;
+        };
+        var isCoinToss = function () {
+            var c = $gameMessage.choices();
+            return c.length === 2 && /^\s*heads\s*$/i.test(c[0]) && /^\s*tails\s*$/i.test(c[1]);
+        };
+        var _handling = Window_ChoiceList.prototype.processHandling;
+        Window_ChoiceList.prototype.processHandling = function () {
+            if (this.isOpenAndActive() && Input.isTriggered('backspace') && isCoinToss()) {
+                if ($gameParty.hasItem($dataItems[LUCKY_COIN])) {
+                    Input._currentState.shift = true;
+                    held = HOLD_STEPS;
+                    this.processOk();
+                } else {
+                    SoundManager.playBuzzer();
+                }
+                return;
+            }
+            return _handling.apply(this, arguments);
+        };
+
+        if (list.c > 0) {
+            document.addEventListener('keydown', function (e) {
+                if (e.keyCode === END) Input._currentState.c = true;
+            });
+            document.addEventListener('keyup', function (e) {
+                if (e.keyCode !== END) return;
+                if (Input._currentState.c && !Input._previousState.c) late.push('c');
+                else Input._currentState.c = false;
+            });
+        }
+
+        // [SHIFT] and [C] are the only keys the game's texts name.
+        var name = function (text) {
+            return text.indexOf('[') < 0 ? text : text.replace(/\[SHIFT\]/g, '[L2]').replace(/\[C\]/g, '[R2]');
+        };
+        var _onLoad = DataManager.onLoad;
+        DataManager.onLoad = function (object) {
+            var r = _onLoad.apply(this, arguments);
+            if (object && (object === $dataItems || object === $dataWeapons || object === $dataSkills)) {
+                object.forEach(function (o) { if (o && o.description) o.description = name(o.description); });
+            }
+            return r;
+        };
+        var _add = Game_Message.prototype.add;
+        Game_Message.prototype.add = function (text) {
+            return _add.call(this, typeof text === 'string' ? name(text) : text);
+        };
+        log('buttons: X lights a torch and spends the lucky coin, L2 is Shift, R2 is C');
+    }
+
+    //-------------------------------------------------------------------------
+    // 7b. Sound effects
+    //
+    // MV makes a new WebAudio for every sound effect it plays, and each one reads its
+    // file through the browser process, scans the bytes for loop tags and decodes
+    // them again: a footstep on every step with YEP_FootstepSounds, 2.6% of the logic
+    // step while walking on map 31. A decoded effect of up to four seconds is kept, up
+    // to 16 MB of samples, oldest first out, and a later play of the same file takes
+    // the same samples and loop points at once instead of after the read and decode.
+    // Music, ambience and jingles load as before.
+    //-------------------------------------------------------------------------
+    function installSeCache() {
+        if (typeof WebAudio === 'undefined' || typeof AudioManager === 'undefined' ||
+                !WebAudio.prototype._load || !WebAudio.prototype._onLoad) return;
+        var MAX_SECONDS = 4, LIMIT = 4e6;   // samples kept, all channels: 16 MB of floats
+        var kept = new Map(), total = 0, hits = 0, misses = 0;
+        var isSe = function (url) {
+            return typeof url === 'string' && url.indexOf(AudioManager._path + 'se/') === 0;
+        };
+        var _load = WebAudio.prototype._load, _onLoad = WebAudio.prototype._onLoad;
+        WebAudio.prototype._load = function (url) {
+            var hit = WebAudio._context && isSe(url) ? kept.get(url) : undefined;
+            if (hit) {
+                kept.delete(url);
+                kept.set(url, hit);         // most recently used last
+                hits++;
+                this._buffer = hit.buffer;
+                this._totalTime = hit.totalTime;
+                this._sampleRate = hit.sampleRate;
+                this._loopStart = hit.loopStart;
+                this._loopLength = hit.loopLength;
+                this._onLoad();
+                return;
+            }
+            this._fnhSe = isSe(url) ? url : null;
+            return _load.apply(this, arguments);
+        };
+        WebAudio.prototype._onLoad = function () {
+            var url = this._fnhSe, b = this._buffer;
+            if (url && b) {
+                this._fnhSe = null;
+                misses++;
+                if (b.duration <= MAX_SECONDS && !kept.has(url)) {
+                    var size = b.length * b.numberOfChannels;
+                    kept.set(url, { buffer: b, totalTime: this._totalTime, sampleRate: this._sampleRate,
+                                    loopStart: this._loopStart, loopLength: this._loopLength, size: size });
+                    total += size;
+                    while (total > LIMIT && kept.size > 1) {
+                        var oldest = kept.keys().next().value;
+                        total -= kept.get(oldest).size;
+                        kept.delete(oldest);
+                    }
+                }
+            }
+            return _onLoad.apply(this, arguments);
+        };
+        if (process.env.FNH_FRAMEPROF === '1' || CFG.verbose) {
+            var lastLine = '';
+            setInterval(function () {
+                var line = 'sound effects: ' + hits + ' played from memory, ' + misses + ' read from the card, ' +
+                    kept.size + ' kept (' + (total * 4 / 1048576).toFixed(1) + ' MB)';
+                if (line !== lastLine && hits + misses > 0) { lastLine = line; log(line); }
+            }, 30000);
+        }
+        log('sound effects decoded once and kept');
     }
 
     //-------------------------------------------------------------------------

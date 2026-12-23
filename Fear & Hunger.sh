@@ -46,6 +46,16 @@ fail() { echo "$*"; pm_message "$*" 2>/dev/null; sleep 8; pm_finish 2>/dev/null;
 [ -f nwjs/nw ] || fail "NW.js missing: run prepare_fh_arkos.sh on the Mac again"
 [ -f glibc/ld-linux-aarch64.so.1 ] || fail "glibc missing: run prepare_fh_arkos.sh on the Mac again"
 
+# --- the engine into memory, ahead of the game -----------------------------------
+# NW.js is one 282 MB library, of which a session uses some 215 MB. Left alone, each
+# piece is read from the card the moment it is first needed, about 9 ms at a time with
+# the game standing still: freezes of 1 to 3 s all through the first minute after the
+# handheld was switched on. Reading it in one go takes about 5 s, most of it while this
+# script is still setting up, and fills the same page cache the pieces would. The Mali
+# driver is on the other card, so it is read alongside.
+cat nwjs/lib/libnw.so nwjs/icudtl.dat nwjs/v8_context_snapshot.bin >/dev/null 2>&1 &
+cat /usr/local/lib/aarch64-linux-gnu/libEGL.so.1 >/dev/null 2>&1 &
+
 MODE="$( [ -f mode.txt ] && tr -d ' \r\n' < mode.txt )"; MODE="${MODE:-wayland}"
 echo "mode: $MODE"
 

@@ -22,10 +22,12 @@ Frame rate on the device's screen (the target is 30):
 
 - Most maps: 28–32 fps.
 - A busy dungeon map with 350 events: 23–29 fps (the original port: 9–16).
-- The largest maps (about 390 events) and fights: about 22 fps. Still being worked on.
+- The largest maps (about 390 events): 29–33 fps once the first half minute has passed.
+- Fights: 30 fps, with a slower second or two as each fight starts.
 - Menus: 35–48 fps.
 
-Measured over a 50-minute session, with the CPU slowed down by heat for most of it.
+Measured over a 50-minute session, with the CPU slowed down by heat for most of it. The
+largest maps and fights were measured later, in shorter test runs.
 
 ## What you need
 
@@ -85,13 +87,18 @@ files, so NW.js, the libraries, the game and your saves stay as they are.
 | D-pad, left stick | Move, choose |
 | A | Confirm, talk, interact |
 | B | Cancel, open the menu |
-| Y | Dash |
-| X | Delete a letter on the name entry screen |
-| L1 / R1, L2 / R2 | Page up / down in long lists |
+| X | Light a torch. At a coin toss: take the highlighted side and spend a lucky coin on it. On the name entry screen: delete a letter |
+| Y, L2 | Shift: hold to dash; also shoots the bow and backstabs, as the game's texts explain |
+| R2 | Phase step (the C key), once you have the skill |
+| L1 / R1 | Page up / down in long lists, previous / next party member. Hold R1 to skip through messages |
 | Start, Select | Open the menu |
 | Select + Start | Quit |
 
-The mapping is in `fearandhunger/fearandhunger.gptk`.
+X buzzes if you have no torch or no lucky coin. Holding L2 (or Y) while you confirm with A
+spends the lucky coin too, as Shift does on a PC. Item and skill texts name the button
+instead of the key: `[L2]` for `[SHIFT]`, `[R2]` for `[C]`.
+
+The mapping is in `fearandhunger/fearandhunger.gptk`; what X and R2 do is in `patch.js`, section 8.
 
 ## What the port changes
 
@@ -115,6 +122,11 @@ back. The file has one `KEY=VALUE` per line, and it explains each one.
 | Fullscreen shader filters off | `FNH_FILTERS=99` |
 | Fog layers off | `FNH_FOG=99` (all), `FNH_FOG=1` (one layer) |
 | Audio decoded at 22 kHz | `FNH_AUDIO_HZ=0` |
+| The image cache holds 24 megapixels instead of 10, so coming back from a fight reloads nothing from the card | `FNH_CACHE_MP=10` |
+| Big pictures (fight sheets, tilesets, backgrounds) are decoded on background threads while a scene is set up | `FNH_DECODE=0` |
+| Text widths and window colours are worked out once; empty enemy target windows in fights are cleared once, not every frame | `FNH_TEXT_OPT=0` |
+| Sound effects are decoded once and kept in memory (up to 16 MB), instead of read from the card on every footstep | `FNH_SE_CACHE=0` |
+| X and R2 have the torch, lucky coin and phase step; a quick tap during a slow frame is no longer lost | `FNH_BUTTONS=0` |
 
 Also in `settings.txt`, off by default: `FNH_SKIP_VIDEO=1` skips the 33-second intro
 video, and `FNH_AUDIO_LATENCY=playback` uses a larger audio buffer if the sound crackles.
@@ -122,10 +134,15 @@ video, and `FNH_AUDIO_LATENCY=playback` uses a larger audio buffer if the sound 
 Outside `patch.js`:
 
 - **`package.json`**: the JavaScript engine compiles the game's busiest code sooner, sets
-  memory limits, and turns off Chromium's background services.
+  memory limits, and turns off Chromium's background services. It also gives the engine no
+  network (a proxy that does not exist): Chromium downloaded AI model files over Wi-Fi
+  during play and unpacked them about a minute in. The game itself never goes online.
 - **`gl_args.txt`**: draws through OpenGL ES, synced to the screen.
 - **The launcher, `Fear & Hunger.sh`**, does the following while the game runs; all of
   it is undone at exit:
+  - Reads the engine into memory while it sets up. Otherwise its code came off the card
+    in small pieces during play, and the game froze for 1 to 3 seconds at a time in the
+    first minute after the handheld was switched on.
   - Adds 1 GB of compressed swap in RAM (zram).
   - Sets the CPU, GPU and memory clocks to performance.
   - Runs the game at a higher priority.
@@ -154,7 +171,8 @@ right after the session.
 
 ## Known issues
 
-- The largest maps and fights run at about 22 fps.
+- The first map after the handheld is switched on can still pause for a second or two
+  while its files are read from the card.
 - The handheld heats up to 80–85 °C and slows its CPU down after a few minutes of play.
 - In long sessions (45 minutes or more), memory fills up and the game can start to
   stutter. Quitting and starting again fixes it.

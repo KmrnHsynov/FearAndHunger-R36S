@@ -1,13 +1,26 @@
+# Fear & Hunger on the R36S: which key each button sends. The game is keyboard only.
+# X and R2 get their meaning in patch.js, section 8.
+
+# Menu
 back = esc
 start = esc
+
+# A confirms and talks, B cancels and opens the menu
 a = enter
 b = esc
+# X lights a torch, spends the lucky coin at a coin toss, deletes a letter of a name
 x = backspace
+# Y and L2 are both Shift: dash, shoot the bow, backstab, and held with A at a coin
+# toss the lucky coin
 y = shift
-l1 = q
-r1 = w
-l2 = pageup
-r2 = pagedown
+l2 = shift
+# R2 is C, the phase step skill
+r2 = end
+
+# Pages of long lists and the next party member; R1 held fast-forwards messages
+l1 = pageup
+r1 = pagedown
+
 up = up
 down = down
 left = left
