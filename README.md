@@ -125,7 +125,10 @@ back. The file has one `KEY=VALUE` per line, and it explains each one.
 | The image cache holds 24 megapixels instead of 10, so coming back from a fight reloads nothing from the card | `FNH_CACHE_MP=10` |
 | Big pictures (fight sheets, tilesets, backgrounds) are decoded on background threads while a scene is set up | `FNH_DECODE=0` |
 | Text widths and window colours are worked out once; empty enemy target windows in fights are cleared once, not every frame | `FNH_TEXT_OPT=0` |
+| Letters and labels are drawn once and copied from then on; the item menu wrote its descriptions letter by letter | `FNH_TEXT_COPIES=0` |
 | Sound effects are decoded once and kept in memory (up to 16 MB), instead of read from the card on every footstep | `FNH_SE_CACHE=0` |
+| Music and ambience are decoded a few seconds ahead instead of whole; a track took up to 25 MB and was decoded again after every fight. The samples are the same, every one | `FNH_MUSIC_STREAM=0` |
+| The map screen is kept while a menu or a fight is up instead of rebuilt, picture sprites are made when a picture is shown, and the picture behind a menu is copied straight from the screen | `FNH_KEEP_MAP=0` |
 | X and R2 have the torch, lucky coin and phase step; a quick tap during a slow frame is no longer lost | `FNH_BUTTONS=0` |
 
 Also in `settings.txt`, off by default: `FNH_SKIP_VIDEO=1` skips the 33-second intro
@@ -142,7 +145,12 @@ Outside `patch.js`:
   it is undone at exit:
   - Reads the engine into memory while it sets up. Otherwise its code came off the card
     in small pieces during play, and the game froze for 1 to 3 seconds at a time in the
-    first minute after the handheld was switched on.
+    first minute after the handheld was switched on. `engine.py` also locks the 61 MB
+    that stay in use (listed in `engine-pages.txt`), because the system dropped them
+    and read them again about a minute in. The list fits only this NW.js version; with
+    another one, the engine is read but not locked.
+  - Has glibc give freed memory back (`MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`,
+    `MALLOC_TRIM_THRESHOLD_`). Left alone it kept 100 MB and more of holes.
   - Adds 1 GB of compressed swap in RAM (zram).
   - Sets the CPU, GPU and memory clocks to performance.
   - Runs the game at a higher priority.

@@ -36,7 +36,7 @@ NW_SHA256="7d8cc1891ada76aa1d0e121e237ad7627182fd6fd5ae92ac2e2bafb708962f9c"
 
 # The port's own files, as they sit under fearandhunger/ in this repository.
 PORT_FILES="patch.js package.json gl_args.txt settings.txt mode.txt sysmon.py
-fearandhunger.gptk libs.aarch64-README.txt licenses/README.txt
+engine.py engine-pages.txt fearandhunger.gptk libs.aarch64-README.txt licenses/README.txt
 tools/decrypt_assets.py tools/optimize_audio.py"
 
 for t in curl ar tar gzip python3; do

@@ -47,14 +47,16 @@ fail() { echo "$*"; pm_message "$*" 2>/dev/null; sleep 8; pm_finish 2>/dev/null;
 [ -f glibc/ld-linux-aarch64.so.1 ] || fail "glibc missing: run prepare_fh_arkos.sh on the Mac again"
 
 # --- the engine into memory, ahead of the game -----------------------------------
-# NW.js is one 282 MB library, of which a session uses some 215 MB. Left alone, each
-# piece is read from the card the moment it is first needed, about 9 ms at a time with
-# the game standing still: freezes of 1 to 3 s all through the first minute after the
-# handheld was switched on. Reading it in one go takes about 5 s, most of it while this
-# script is still setting up, and fills the same page cache the pieces would. The Mali
-# driver is on the other card, so it is read alongside.
-cat nwjs/lib/libnw.so nwjs/icudtl.dat nwjs/v8_context_snapshot.bin >/dev/null 2>&1 &
-cat /usr/local/lib/aarch64-linux-gnu/libEGL.so.1 >/dev/null 2>&1 &
+# engine.py reads NW.js's 282 MB library while this script is still setting up, and
+# locks the part that stays in use. Without that the game stands still for seconds
+# while pieces of it come off the card. The Mali driver is on the other card, so it is
+# read alongside.
+if command -v python3 >/dev/null && [ -f engine.py ]; then
+  $ESUDO python3 "$GAMEDIR/engine.py" $$ "$GAMEDIR/nwjs/lib/libnw.so" "$GAMEDIR/engine-pages.txt" &
+else
+  cat nwjs/lib/libnw.so >/dev/null 2>&1 &
+fi
+cat nwjs/icudtl.dat nwjs/v8_context_snapshot.bin /usr/local/lib/aarch64-linux-gnu/libEGL.so.1 >/dev/null 2>&1 &
 
 MODE="$( [ -f mode.txt ] && tr -d ' \r\n' < mode.txt )"; MODE="${MODE:-wayland}"
 echo "mode: $MODE"
@@ -119,6 +121,10 @@ if [ -z "${SDL_GAMECONTROLLERCONFIG_FILE:-}" ] && [ "${#sdl_controllerconfig}" -
 fi
 
 # --- the command Weston runs ----------------------------------------------------
+# The MALLOC_ settings: glibc keeps freed memory in up to 32 pools and raises the size
+# from which a buffer gets pages of its own to that of the largest one freed, so decoded
+# pictures and sound left 100-160 MB of holes behind. With two pools and that size fixed
+# at 256 KB, freed buffers go back to the system.
 # A small script, so the bundled glibc is only on the library path of nw itself,
 # never of Weston or the shell tools.
 if [ "$MODE" = "wayland" ]; then OZONE="--ozone-platform=wayland"; else OZONE="--ozone-platform=x11"; fi
@@ -151,7 +157,8 @@ renice -n -10 \$\$ >/dev/null 2>&1 && echo "nw priority: nice -10"
 echo "inside weston: DISPLAY=\$DISPLAY WAYLAND_DISPLAY=\$WAYLAND_DISPLAY"
 echo "LD_PRELOAD=\$LD_PRELOAD"
 echo "LD_LIBRARY_PATH=\$LD_LIBRARY_PATH"
-exec env LD_LIBRARY_PATH="$NW_LIBS:\$LD_LIBRARY_PATH" \\
+exec env MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=262144 MALLOC_TRIM_THRESHOLD_=262144 \\
+  LD_LIBRARY_PATH="$NW_LIBS:\$LD_LIBRARY_PATH" \\
   "$GAMEDIR/nwjs/nw" $OZONE $GL_ARGS \\
   --user-data-dir="$PROFILE" --disk-cache-dir="$PROFILE/cache" \\
   --disk-cache-size=8388608 --media-cache-size=1048576 \\
@@ -214,6 +221,7 @@ echo "weston exited with code $?"
 $ESUDO pkill -9 -f -- "--user-data-dir=${PROFILE%?}[${PROFILE: -1}]" 2>/dev/null
 $ESUDO pkill -9 -f "$GAMEDIR/nwjs/chrome_crashpad_handle[r]" 2>/dev/null
 $ESUDO pkill -f "$GAMEDIR/sysmon.p[y]" 2>/dev/null
+$ESUDO pkill -f "$GAMEDIR/engine.p[y]" 2>/dev/null
 $ESUDO $weston_dir/westonwrap.sh cleanup
 if [[ "$PM_CAN_MOUNT" != "N" ]]; then $ESUDO umount "$weston_dir" 2>/dev/null; fi
 $ESUDO rm -rf "$PROFILE"

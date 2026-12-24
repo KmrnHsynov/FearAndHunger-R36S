@@ -107,12 +107,20 @@
         // instead of on the game's thread at their first draw (section 4f). The same
         // textures. 0 decodes them the usual way.
         decode:      process.env.FNH_DECODE !== '0',
+        // The map's sprites kept while a menu or a fight is up, picture sprites made when
+        // a picture is shown, the menu's background copied straight (section 4g).
+        keepMap:     process.env.FNH_KEEP_MAP !== '0',
         // Text widths and window colours worked out once, and blank enemy select
         // windows cleared once rather than every frame (section 7). Same pixels.
         textOpt:     process.env.FNH_TEXT_OPT !== '0',
+        // Letters and short labels drawn once and copied after that (section 7a). Same
+        // pixels. 0 draws each one anew.
+        textCopies:  process.env.FNH_TEXT_COPIES !== '0',
         // Sound effects decoded once and kept in memory (section 7b). Same sound,
         // without the file read and decode before each play.
         seCache:     process.env.FNH_SE_CACHE !== '0',
+        // Music and ambience decoded a few seconds ahead instead of whole (section 7c).
+        musicStream: process.env.FNH_MUSIC_STREAM !== '0',
         // The game's extra keys on the handheld's buttons (section 8). 0 leaves X as the
         // name entry screen's delete key only, and R2 without a use.
         buttons:     process.env.FNH_BUTTONS !== '0',
@@ -597,6 +605,7 @@
         if (CFG.windowOpt) installWindowParts();
         if (CFG.memOpt) { installTilemapTextures(); installSceneCleanup(); }
         if (CFG.decode) installImageDecode();
+        if (CFG.keepMap) installSceneReuse();
 
         if (CFG.verbose) {
             var frames = 0, worst = 0, last = performance.now(), lastReport = last;
@@ -944,6 +953,7 @@
         if (CFG.eventOpt) installMetaNames();
         if (CFG.textOpt) installTextWork();
         if (CFG.seCache) installSeCache();
+        if (CFG.musicStream) installMusicStream();
         if (CFG.buttons) installButtons();
 
         if (process.env.FNH_FRAMEPROF === '1') installFrameProfiler();
@@ -1458,6 +1468,144 @@
     }
 
     //-------------------------------------------------------------------------
+    // 4g. Going in and out of menus and fights
+    //
+    // MV throws the map screen away whenever a menu or a fight opens, and on the way
+    // back reads the map file again and builds everything anew: on the device one frame
+    // of 0.4-0.7 s every time, for the same map with the same events. Three parts:
+    //
+    // - The map's sprites are kept meanwhile and put back. Only if it is still the same
+    //   game, map and list of characters, and never after a transfer; otherwise they are
+    //   built as before. Each sprite follows its character at every step anyway, so
+    //   whatever changed in between shows. The map file's data is kept with them, less
+    //   anything plugins have added to it since it was read (YEP_SaveEventLocations
+    //   marks it, and reading it again used to lose the mark).
+    // - A hundred picture sprites were made for every map and fight, and updated at
+    //   every step, nearly all without a picture. They are now made at the step a
+    //   picture is shown, in the same order. FilterController addresses them by position,
+    //   so with FNH_FILTERS on all hundred are made.
+    // - The picture behind a menu was drawn to a texture, read back and converted in
+    //   JavaScript. It is now drawn to the canvas and copied from there.
+    // FNH_KEEP_MAP=0 turns this off.
+    //-------------------------------------------------------------------------
+    function installSceneReuse() {
+        if (typeof Scene_Map === 'undefined' || typeof Spriteset_Map === 'undefined' ||
+                typeof DataManager === 'undefined' || typeof SceneManager === 'undefined') return;
+        var kept = null, dataKeys = null, stats = { kept: 0, built: 0 };
+
+        var _onLoad = DataManager.onLoad;
+        DataManager.onLoad = function (object) {
+            var r = _onLoad.apply(this, arguments);
+            if (object && object === $dataMap) dataKeys = Object.keys(object);
+            return r;
+        };
+        // The characters Spriteset_Map.createCharacters makes sprites for, in its order.
+        var characters = function () {
+            var list = $gameMap.events().concat($gameMap.vehicles());
+            $gamePlayer.followers().reverseEach(function (f) { list.push(f); });
+            list.push($gamePlayer);
+            return list;
+        };
+        var fits = function (k) {
+            if (!k || !$gameMap || k.map !== $gameMap || k.id !== $gameMap.mapId() || k.data !== $dataMap || !dataKeys) return false;
+            var sprites = k.spriteset._characterSprites, list = characters();
+            return !!sprites && sprites.length === list.length &&
+                list.every(function (c, i) { return sprites[i]._character === c; });
+        };
+
+        var _terminate = Scene_Map.prototype.terminate;
+        Scene_Map.prototype.terminate = function () {
+            var r = _terminate.apply(this, arguments);
+            kept = this._spriteset && $dataMap && !SceneManager.isNextScene(Scene_Map) && !$gamePlayer.isTransferring() ?
+                { spriteset: this._spriteset, map: $gameMap, id: $gameMap.mapId(), data: $dataMap } : null;
+            return r;
+        };
+        var _loadMapData = DataManager.loadMapData;
+        DataManager.loadMapData = function (mapId) {
+            if (kept && kept.id === mapId && !$gamePlayer.isTransferring() && fits(kept)) {
+                Object.keys($dataMap).forEach(function (k) { if (dataKeys.indexOf(k) < 0) delete $dataMap[k]; });
+                return;
+            }
+            kept = null;
+            return _loadMapData.apply(this, arguments);
+        };
+        var _createSpriteset = Scene_Map.prototype.createSpriteset;
+        Scene_Map.prototype.createSpriteset = function () {
+            var k = kept;
+            kept = null;
+            if (this._transfer || !fits(k)) {
+                stats.built++;
+                return _createSpriteset.apply(this, arguments);
+            }
+            stats.kept++;
+            this._spriteset = k.spriteset;
+            // A fight's opening hides them.
+            this._spriteset._characterSprites.forEach(function (s) { if (s._hiding) s.show(); });
+            this._spriteset.update();
+            this.addChild(this._spriteset);
+            if (decodeSoon) redecode(this._spriteset);
+        };
+        // The pictures whose textures were let go meanwhile, decoded in the background (4f)
+        // before the first frame needs them. Building the sprites anew used to ask for them.
+        var redecode = function (node) {
+            if (!node.visible || !node.renderable) return;
+            if (node._bitmap) decodeSoon(node._bitmap);
+            if (Array.isArray(node.bitmaps)) node.bitmaps.forEach(decodeSoon);
+            for (var i = 0; i < node.children.length; i++) redecode(node.children[i]);
+        };
+        // Back at the title, or dead: that map is not coming back.
+        var _onSceneStart = SceneManager.onSceneStart;
+        SceneManager.onSceneStart = function () {
+            var s = this._scene;
+            if (kept && (s instanceof Scene_Title || s instanceof Scene_Gameover)) kept = null;
+            return _onSceneStart.apply(this, arguments);
+        };
+
+        if (CFG.filters < 1 && typeof Sprite_Picture !== 'undefined' && Spriteset_Base.prototype.createPictures) {
+            Spriteset_Base.prototype.createPictures = function () {
+                var box = new Sprite(), width = Graphics.boxWidth, height = Graphics.boxHeight, made = [];
+                box.setFrame((Graphics.width - width) / 2, (Graphics.height - height) / 2, width, height);
+                var fill = function () {
+                    var shown = $gameScreen._pictures, first = $gameScreen.realPictureId(0), n = $gameScreen.maxPictures();
+                    for (var i = 1; i <= n; i++) {
+                        if (!shown[first + i] || made[i]) continue;
+                        made[i] = new Sprite_Picture(i);
+                        var place = 0;
+                        for (var j = 1; j < i; j++) if (made[j]) place++;
+                        box.addChildAt(made[i], place);
+                    }
+                };
+                box.update = function () { fill(); Sprite.prototype.update.call(this); };
+                this._pictureContainer = box;
+                fill();
+                this.addChild(box);
+            };
+        }
+
+        var _snap = Bitmap.snap;
+        Bitmap.snap = function (stage) {
+            var r = Graphics._renderer, view = r && r.view, w = Graphics.width, h = Graphics.height;
+            if (!stage || !Graphics.isWebGL() || !view || view.width !== w || view.height !== h || r.resolution !== 1) {
+                return _snap.apply(this, arguments);
+            }
+            var bitmap = new Bitmap(w, h);
+            r.render(stage);
+            stage.worldTransform.identity();
+            bitmap._context.drawImage(view, 0, 0);
+            bitmap._setDirty();
+            return bitmap;
+        };
+        if (process.env.FNH_FRAMEPROF === '1' || CFG.verbose) {
+            var lastLine = '';
+            setInterval(function () {
+                var line = 'map screen: built ' + stats.built + ' times, kept ' + stats.kept + ' times';
+                if (line !== lastLine) { lastLine = line; log(line); }
+            }, 30000);
+        }
+        log('map screen kept while a menu or a fight is up');
+    }
+
+    //-------------------------------------------------------------------------
     // 4c. Window backgrounds and frames
     //
     // A window paints its background and frame into new bitmaps every time its size,
@@ -1636,6 +1784,7 @@
     // how PIXI and the tilemap upload pictures. Anything else goes the usual way.
     // FNH_DECODE=0 turns this off.
     //-------------------------------------------------------------------------
+    var decodeSoon = null;      // set by installImageDecode, used by the kept map screen (4g)
     function installImageDecode() {
         if (typeof createImageBitmap !== 'function' || typeof WebGLRenderingContext === 'undefined' ||
                 typeof Bitmap === 'undefined' || !Bitmap.prototype._onLoad || typeof ImageManager === 'undefined' ||
@@ -1717,6 +1866,7 @@
             });
         };
 
+        decodeSoon = function (bmp) { if (bmp && bmp._loadingState === 'loaded' && Graphics.isWebGL()) start(bmp); };
         var _loadBitmap = ImageManager.loadBitmap;
         ImageManager.loadBitmap = function () {
             var bmp = _loadBitmap.apply(this, arguments);
@@ -2129,6 +2279,10 @@
             };
             done.push('text widths measured once');
         }
+        if (CFG.textCopies && done.length && typeof document.createElement('canvas').getContext('2d')
+                .measureText('x').actualBoundingBoxLeft === 'number') {
+            if (installTextCopies(function () { return fontReady; })) done.push('letters and labels copied, not redrawn');
+        }
         if (typeof Window_Base !== 'undefined' &&
                 String(Window_Base.prototype.textColor).indexOf('windowskin.getPixel(px, py)') !== -1) {
             var _textColor = Window_Base.prototype.textColor;
@@ -2271,6 +2425,116 @@
     }
 
     //-------------------------------------------------------------------------
+    // 7a. Letters and labels
+    //
+    // Item descriptions and messages are drawn one character at a time, and every
+    // character costs about 0.8 ms on this CPU: the font string is parsed, the letter
+    // shaped twice and its outline stroked. One item's description took 80 ms, on
+    // every move of the cursor, and scrolling a list redrew two dozen names.
+    // Letters, and short texts drawn a second time, are kept on shared sheets and
+    // copied from there. A sheet holds the outline with the fill over it, and laying
+    // that on the window is the same sum as drawing one after the other. Chromium
+    // places letters on quarters of a pixel across and whole pixels down, so four
+    // copies of a letter cover every position, checked pixel for pixel. Copies are made between frames, two at
+    // a time: a text that has none yet is drawn as before, and never waits for one.
+    // Text that would be squeezed to fit, or is half transparent, goes the usual way.
+    //-------------------------------------------------------------------------
+    function installTextCopies(fontReady) {
+        var P = Bitmap.prototype;
+        if (String(P._drawTextOutline).indexOf('context.strokeText(text, tx, ty, maxWidth);') === -1 ||
+                String(P._drawTextBody).indexOf('context.fillText(text, tx, ty, maxWidth);') === -1) return false;
+        var LONGEST = 40, SHEET_W = 512, SHEET_H = 256, MAX_SHEETS = 16;    // 8 MB
+        var copies = new Map(), queue = [], timer = 0;
+        var seen = new Map();       // key -> true once its copy is queued
+        var sheets = 0, sheet = null, penX = 0, penY = 0, rowH = 0;
+        var forget = function () { copies.clear(); seen.clear(); queue.length = 0; sheets = 0; sheet = null; };
+        if (document.fonts && document.fonts.addEventListener) document.fonts.addEventListener('loading', forget);
+        var probe = document.createElement('canvas').getContext('2d');
+
+        var make = function (job) {
+            probe.font = job.font;
+            var m = probe.measureText(job.text), pad = Math.ceil(job.outlineWidth / 2) + 2;
+            var left = Math.ceil(Math.max(m.actualBoundingBoxLeft, 0)) + pad;
+            var top = Math.ceil(Math.max(m.actualBoundingBoxAscent, 0)) + pad;
+            var w = left + Math.ceil(Math.max(m.actualBoundingBoxRight, 0)) + pad + 1;
+            var h = top + Math.ceil(Math.max(m.actualBoundingBoxDescent, 0)) + pad;
+            if (!(w <= SHEET_W && h <= SHEET_H)) return;
+            if (sheet && penX + w > SHEET_W) { penX = 0; penY += rowH; rowH = 0; }
+            if (!sheet || penY + h > SHEET_H) {
+                if (sheets >= MAX_SHEETS) forget();
+                var canvas = document.createElement('canvas');
+                canvas.width = SHEET_W;
+                canvas.height = SHEET_H;
+                sheet = canvas.getContext('2d');
+                sheet.textBaseline = 'alphabetic';
+                sheets++;
+                penX = penY = rowH = 0;
+            }
+            var own = { _context: sheet, textColor: job.textColor, outlineColor: job.outlineColor,
+                outlineWidth: job.outlineWidth };
+            sheet.font = job.font;
+            P._drawTextOutline.call(own, job.text, penX + left + job.part, penY + top, 0xffffffff);
+            P._drawTextBody.call(own, job.text, penX + left + job.part, penY + top, 0xffffffff);
+            seen.delete(job.key);
+            copies.set(job.key, { canvas: sheet.canvas, x: penX, y: penY, w: w, h: h, left: left, top: top });
+            penX += w;
+            rowH = Math.max(rowH, h);
+        };
+        var work = function () {
+            timer = 0;
+            if (fontReady()) for (var n = 0; n < 2 && queue.length; n++) make(queue.shift());
+            if (queue.length) timer = setTimeout(work, 20);
+        };
+
+        var _drawText = P.drawText;
+        P.drawText = function (text, x, y, maxWidth, lineHeight, align) {
+            var type = typeof text, ctx = this._context;
+            if ((type !== 'string' && type !== 'number') || !ctx || !fontReady() || ctx.globalAlpha !== 1 ||
+                    ctx.globalCompositeOperation !== 'source-over') return _drawText.apply(this, arguments);
+            text = String(text);
+            if (!text.length || text.length > LONGEST) return _drawText.apply(this, arguments);
+            if (align !== 'left' && align !== 'center' && align !== 'right') {
+                // Anything else leaves the context's own alignment (section 4b).
+                align = ctx.textAlign;
+                if (align === 'center' || align === 'right') return _drawText.apply(this, arguments);
+            }
+            var width = this.measureTextWidth(text), space = maxWidth || 0xffffffff;
+            if (width > space) return _drawText.apply(this, arguments);
+            var left = align === 'right' ? x + space - width : align === 'center' ? x + (space - width) / 2 : x;
+            // Inside a longer text every letter rounds from its own place, so there the
+            // start is kept exact.
+            if (text.length === 1) left = Math.floor(left * 4 + 0.5) / 4;
+            var over = Math.floor(left), part = left - over;
+            var down = Math.floor(y + lineHeight - (lineHeight - this.fontSize * 0.7) / 2 + 0.5);
+            var font = this._makeFontNameText();
+            if (!(Math.abs(over) < 1e6 && Math.abs(down) < 1e6)) return _drawText.apply(this, arguments);
+            var style = font + '|' + this.textColor + '|' + this.outlineColor + '|' + this.outlineWidth + '|';
+            var end = '|' + text, c = copies.get(style + part + end);
+            if (!c) {
+                var state = seen.get(style + part + end);
+                if (state === undefined && seen.size > 2000) { seen.clear(); queue.length = 0; }
+                if (state === false || (state === undefined && text.length === 1)) {
+                    // A letter seen once will be wanted at the other quarters too.
+                    for (var n = 0; n < (text.length === 1 ? 4 : 1); n++) {
+                        var at = (part + n / 4) % 1, key = style + at + end;
+                        if (seen.get(key) || copies.has(key)) continue;
+                        seen.set(key, true);
+                        queue.push({ key: key, text: text, font: font, part: at, textColor: this.textColor,
+                            outlineColor: this.outlineColor, outlineWidth: this.outlineWidth });
+                    }
+                    if (!timer) timer = setTimeout(work, 20);
+                } else if (state === undefined) {
+                    seen.set(style + part + end, false);
+                }
+                return _drawText.apply(this, arguments);
+            }
+            ctx.drawImage(c.canvas, c.x, c.y, c.w, c.h, over - c.left, down - c.top, c.w, c.h);
+            this._setDirty();
+        };
+        return true;
+    }
+
+    //-------------------------------------------------------------------------
     // 7b. Sound effects
     //
     // MV makes a new WebAudio for every sound effect it plays, and each one reads its
@@ -2335,6 +2599,273 @@
             }, 30000);
         }
         log('sound effects decoded once and kept');
+    }
+
+    //-------------------------------------------------------------------------
+    // 7c. Music and ambience, a few seconds at a time
+    //
+    // MV decodes a whole track before it plays a note of it: 25 MB for the longest
+    // ambience, 36-55 MB with the music and what is waiting to be collected. And it
+    // does so again at every fight, every return from one and most map changes,
+    // 2-11 s of one core on the device just as the new scene starts. Here the file
+    // stays as it is (1 MB at most, the last three are kept) and is decoded in slices
+    // of four seconds, six to eleven seconds ahead, into a ring of twelve that the
+    // audio thread plays in a loop. It is the same decoder, and on the device the
+    // samples came out the same, every one. Volume, pan, pitch, fades, the position saved for after a fight and
+    // LOOPSTART/LOOPLENGTH work as before, since only the source node is replaced.
+    // Tracks under ten seconds, files at another sample rate than the audio context
+    // and anything that is not plain Ogg Vorbis load as before, and so does a file the
+    // decoder refuses. FNH_MUSIC_STREAM=0 turns this off.
+    //-------------------------------------------------------------------------
+    function installMusicStream() {
+        if (typeof WebAudio === 'undefined' || typeof AudioManager === 'undefined' ||
+                !WebAudio.prototype._load || !WebAudio.prototype._onXhrLoad || !WebAudio.prototype._startPlaying) return;
+        // Seconds: shortest track, ring, decode more below this, per slice; ms between looks; files kept.
+        var MIN_SECONDS = 10, RING = 12, AHEAD = 6, SLICE = 4, TICK = 500, KEEP = 3;
+        var files = new Map(), stats = { started: 0, late: 0, refused: 0 };
+
+        var isMusic = function (url) {
+            return typeof url === 'string' && url.indexOf(AudioManager._path) === 0 &&
+                /^(bgm|bgs|me)\//.test(url.slice(AudioManager._path.length));
+        };
+
+        // The pages of an Ogg file with one Vorbis stream. A page's granule position is
+        // the number of samples up to the end of the last packet that ends on it.
+        var parse = function (bytes, rate) {
+            var i = 0, n = bytes.length, view = new DataView(bytes.buffer, bytes.byteOffset, n);
+            var pages = [], serial = null, ends = 0, head = 0;
+            while (i + 27 <= n) {
+                if (view.getUint32(i, false) !== 0x4f676753) return null;           // 'OggS'
+                var id = view.getUint32(i + 14, true), count = bytes[i + 26], end = i + 27 + count, ended = 0;
+                if (serial === null) serial = id; else if (serial !== id) return null;
+                if (end > n) return null;
+                for (var s = 0; s < count; s++) {
+                    var size = bytes[i + 27 + s];
+                    end += size;
+                    if (size < 255) ended++;
+                }
+                if (end > n) return null;
+                if (ends < 3) {                 // the three header packets have pages of their own
+                    ends += ended;
+                    if (ends > 3) return null;
+                    head = end;
+                } else {
+                    var granule = view.getUint32(i + 6, true) + view.getInt32(i + 10, true) * 4294967296;
+                    // Pages on which no packet ends go with the next one that has one.
+                    var open = pages.length && !pages[pages.length - 1].ended ? pages.pop() : null;
+                    pages.push({ start: open ? open.start : i, end: end, granule: granule, ended: ended > 0,
+                                 whole: open ? open.whole : !(bytes[i + 5] & 1) });
+                }
+                i = end;
+            }
+            if (i !== n || !pages.length || !pages[pages.length - 1].ended) return null;
+            var at = 28;                        // the first page of a Vorbis stream is always this long
+            if (bytes[at] !== 1 || String.fromCharCode.apply(null, bytes.subarray(at + 1, at + 7)) !== 'vorbis' ||
+                    view.getUint32(at + 12, true) !== rate) return null;
+            for (var p = 1; p < pages.length; p++) if (pages[p].granule < pages[p - 1].granule) return null;
+            var total = pages[pages.length - 1].granule, channels = bytes[at + 11];
+            // The names WebAudio reads off an AudioBuffer.
+            return { bytes: bytes, head: head, pages: pages, block: 1 << (bytes[at + 28] >> 4), fnhStream: true,
+                     numberOfChannels: channels, sampleRate: rate, length: total, duration: total / rate };
+        };
+
+        // Decodes a file in slices from any sample on, round the loop if there is one, and
+        // hands them to write(AudioBuffer, first sample to use, how many), which returns how
+        // many it had room for. A slice is the file's header and a run of its pages, a small
+        // Ogg file of its own. The first packet in it gives no samples, it is only what the
+        // second is added to, so a slice starts a page early.
+        var Reader = function (file, from, loopStart, loopEnd, write, fail) {
+            var self = this, pos = from, busy = false, closed = false, pages = file.pages;
+            this.done = false;
+            this.busy = function () { return busy; };
+            this.close = function () { closed = true; };
+            this.feed = function (samples) {
+                if (busy || closed || this.done) return;
+                if (pos >= loopEnd) {
+                    if (loopStart === null) { this.done = true; write(null, 0, 0); return; }
+                    pos = loopStart;
+                }
+                var first = 0, last;
+                for (var a = 1, b = pages.length - 1; a <= b;) {
+                    var mid = (a + b) >> 1;
+                    if (pages[mid - 1].granule + file.block <= pos) { first = mid; a = mid + 1; } else b = mid - 1;
+                }
+                while (first > 0 && !pages[first].whole) first--;
+                var upTo = Math.min(pos + samples, loopEnd);
+                for (last = first; last < pages.length - 1 && pages[last].granule < upTo;) last++;
+                // The last page's position leaves out the end of its last packet. The decoder
+                // needs a page before it to know how much.
+                if (first === pages.length - 1 && first > 0) do first--; while (first > 0 && !pages[first].whole);
+                var body = file.bytes.subarray(pages[first].start, pages[last].end);
+                var slice = new Uint8Array(file.head + body.length);
+                slice.set(file.bytes.subarray(0, file.head));
+                slice.set(body, file.head);
+                busy = true;
+                WebAudio._context.decodeAudioData(slice.buffer, function (buffer) {
+                    busy = false;
+                    if (closed) return;
+                    var start = pages[last].granule - buffer.length;
+                    var n = Math.min(pages[last].granule, loopEnd) - pos;
+                    if (start > pos || n <= 0 || buffer.sampleRate !== file.sampleRate) return error('slice at ' + start + ' for ' + pos);
+                    pos += write(buffer, pos - start, n);
+                }, error);
+            };
+            var error = function (e) { busy = false; if (!closed) { self.close(); fail(e); } };
+        };
+
+        // Stands in for the AudioBufferSourceNode of a WebAudio.
+        var Source = function (owner, file, loop, offset) {
+            var ctx = WebAudio._context, rate = file.sampleRate, pitch = owner._pitch || 1, self = this;
+            var size = Math.round(RING * rate), ring = ctx.createBuffer(file.numberOfChannels, size, rate);
+            var lanes = [], written = 0, startedAt = 0, node = null, timer = null, stopped = false;
+            for (var c = 0; c < file.numberOfChannels; c++) lanes.push(ring.getChannelData(c));
+            var loopEnd = file.length, loopStart = null;
+            if (loop) {
+                loopStart = Math.round(owner._loopStart * rate);
+                loopEnd = Math.min(file.length, Math.round((owner._loopStart + owner._loopLength) * rate));
+                if (!(loopStart >= 0 && loopEnd > loopStart)) { loopStart = 0; loopEnd = file.length; }
+            }
+            var from = Math.max(0, Math.round(offset * rate));
+            if (from >= loopEnd) from = loop ? loopStart + (from - loopStart) % (loopEnd - loopStart) : loopEnd;
+            this.loop = loop;
+            var played = function () { return node ? Math.max(0, (ctx.currentTime - startedAt) * rate * pitch) : 0; };
+            var write = function (buffer, skip, count) {
+                if (stopped) return 0;
+                // Never over what has yet to be heard, with a second to spare.
+                var used = Math.floor(played());
+                if (!buffer) count = used + size - rate - written;              // the end: silence from here
+                else count = Math.min(count, used + size - rate - written);
+                for (var l = 0; l < lanes.length; l++) {
+                    var from = buffer && buffer.getChannelData(l);
+                    for (var o = 0; o < count;) {
+                        var at = (written + o) % size, n = Math.min(count - o, size - at);
+                        if (from) lanes[l].set(from.subarray(skip + o, skip + o + n), at); else lanes[l].fill(0, at, at + n);
+                        o += n;
+                    }
+                }
+                count = Math.max(count, 0);
+                written = buffer ? written + count : Infinity;
+                if (!node) { begin(); setTimeout(tick, 0); }     // once the reader has moved on
+                return count;
+            };
+            var begin = function () {
+                node = ctx.createBufferSource();
+                node.buffer = ring;
+                node.loop = true;
+                node.playbackRate.setValueAtTime(pitch, ctx.currentTime);
+                node.connect(owner._gainNode);
+                startedAt = ctx.currentTime;
+                node.start(0, 0);
+                // The clock MV reads the position from runs from here.
+                owner._startTime = startedAt - offset / pitch;
+                owner._removeEndTimer();
+                owner._createEndTimer();
+            };
+            var fail = function (e) {
+                if (stopped) return;
+                stats.refused++;
+                log('music: ' + owner._url + ' is decoded whole, the decoder said ' + e);
+                files.delete(owner._url);
+                decodeWhole(owner, file.bytes);
+            };
+            var reader = new Reader(file, from, loopStart, loopEnd, write, fail);
+            var tick = function () {
+                if (stopped || reader.done) return;
+                var ahead = (written - played()) / (rate * pitch);
+                if (node && ahead < 0) {        // the game stood still for longer than was decoded
+                    stats.late++;
+                    owner._startPlaying(loop, owner.seek());
+                    return;
+                }
+                if (ahead < AHEAD) reader.feed((node ? SLICE : 1) * rate * pitch);
+            };
+            timer = setInterval(tick, TICK);
+            tick();
+            stats.started++;
+            this.stop = function () {
+                if (stopped) return;
+                stopped = true;
+                clearInterval(timer);
+                reader.close();
+                if (node) { node.stop(0); node.disconnect(); node.buffer = null; node = null; }
+            };
+            if (window.__fnhMusicTest) window.__fnhMusicTest(this, { ring: ring, written: function () { return written; },
+                played: played, node: function () { return node; }, from: from, loopStart: loopStart, loopEnd: loopEnd,
+                file: file, Reader: Reader });
+        };
+
+        // MV's own way, for a file the decoder refused.
+        var decodeWhole = function (audio, bytes) {
+            var source = audio._sourceNode, loop = !!source && source.loop, pos = source ? audio.seek() : 0;
+            WebAudio._context.decodeAudioData(bytes.slice().buffer, function (buffer) {
+                audio._buffer = buffer;
+                if (source && audio._sourceNode === source) audio._startPlaying(loop, pos % buffer.duration);
+            });
+        };
+
+        var use = function (audio, file) {
+            audio._buffer = file;
+            audio._totalTime = file.duration;
+            audio._sampleRate = file.sampleRate;
+            if (file.loopLength > 0) {
+                audio._loopStart = file.loopStart / file.sampleRate;
+                audio._loopLength = file.loopLength / file.sampleRate;
+            } else {
+                audio._loopStart = 0;
+                audio._loopLength = file.duration;
+            }
+            files.delete(audio._url);
+            files.set(audio._url, file);            // most recently used last
+            while (files.size > KEEP) files.delete(files.keys().next().value);
+            audio._onLoad();
+        };
+        var _load = WebAudio.prototype._load;
+        WebAudio.prototype._load = function (url) {
+            var file = WebAudio._context && files.get(url);
+            if (file) {
+                this._url = url;                // initialize sets it after this call
+                return use(this, file);
+            }
+            return _load.apply(this, arguments);
+        };
+        var _onXhrLoad = WebAudio.prototype._onXhrLoad;
+        WebAudio.prototype._onXhrLoad = function (xhr) {
+            var file = null;
+            if (isMusic(this._url) && !Decrypter.hasEncryptedAudio) {
+                try { file = parse(new Uint8Array(xhr.response), WebAudio._context.sampleRate); } catch (e) { file = null; }
+            }
+            if (!file || file.duration < MIN_SECONDS) return _onXhrLoad.apply(this, arguments);
+            this._readLoopComments(file.bytes);
+            file.loopStart = this._loopStart;
+            file.loopLength = this._loopLength;
+            use(this, file);
+        };
+        var _startPlaying = WebAudio.prototype._startPlaying;
+        WebAudio.prototype._startPlaying = function (loop, offset) {
+            var file = this._buffer;
+            if (!file || !file.fnhStream) return _startPlaying.apply(this, arguments);
+            var ctx = WebAudio._context;
+            this._removeEndTimer();
+            this._removeNodes();
+            this._gainNode = ctx.createGain();
+            this._gainNode.gain.setValueAtTime(this._volume, ctx.currentTime);
+            this._pannerNode = ctx.createPanner();
+            this._pannerNode.panningModel = 'equalpower';
+            this._updatePanner();
+            this._gainNode.connect(this._pannerNode);
+            this._pannerNode.connect(WebAudio._masterGainNode);
+            this._startTime = ctx.currentTime - offset / this._pitch;
+            this._sourceNode = new Source(this, file, loop, offset);
+            this._createEndTimer();
+        };
+        if (process.env.FNH_FRAMEPROF === '1' || CFG.verbose) {
+            var lastLine = '';
+            setInterval(function () {
+                var line = 'music: ' + stats.started + ' starts, ' + stats.late + ' ran dry, ' + stats.refused + ' refused';
+                if (line !== lastLine && stats.started) { lastLine = line; log(line); }
+            }, 30000);
+        }
+        log('music and ambience decoded as they play');
     }
 
     //-------------------------------------------------------------------------
