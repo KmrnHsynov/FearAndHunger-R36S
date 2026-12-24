@@ -30,16 +30,23 @@ def rd(path, default=''):
         return default
 
 
+# Read a hundred times a second, so the file stays open: opening it each time took
+# eight times as long as reading it.
+try:
+    summary = os.open(SUMMARY, os.O_RDONLY)
+except OSError:
+    summary = None
+
+
 def flip_addr():
+    if summary is None:
+        return None
     try:
-        with open(SUMMARY) as f:
-            for line in f:
-                i = line.find('addr: ')
-                if i >= 0:
-                    return line[i + 6:i + 24]
-    except Exception:
-        pass
-    return None
+        s = os.pread(summary, 4096, 0)
+    except OSError:
+        return None
+    i = s.find(b'addr: ')
+    return s[i + 6:i + 24] if i >= 0 else None
 
 
 def game_procs():
@@ -191,4 +198,4 @@ while True:
         if (seen_game and time.time() - last_game > 20) or (not seen_game and time.time() - started > 180) \
                 or time.time() - started > 6 * 3600:
             break
-    time.sleep(0.005)
+    time.sleep(0.01)

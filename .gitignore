@@ -16,7 +16,9 @@ ports_out/
 fearandhunger/log.txt
 fearandhunger/log-game.txt
 fearandhunger/log-sys.txt
+fearandhunger/oldlogs/
 *.rpgsave
+*.rpgsave.bak
 
 # Backups and system files
 *.prev

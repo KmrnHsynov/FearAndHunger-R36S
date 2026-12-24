@@ -34,6 +34,7 @@ FNH_FRAMEPROF=1
 # FNH_MEM_OPT=0               four tilemap textures, last scene's textures kept until idle
 # FNH_TEXTURE_GC=600          textures kept 600 drawn frames after last use (port default 120)
 # FNH_FAST_SAVE=0             MV's own save compression and backup
+# FNH_SAFE_SAVE=0             saves written over the old file, backup deleted at once
 # FNH_SAVE_OBJECTS=0          MV's own save/load encoding (slows the game after every save and load)
 # FNH_RENDER_IDLE=1           draw frames in which no logic step ran
 # FNH_DECODE=0                big pictures decoded on the game's thread at first draw

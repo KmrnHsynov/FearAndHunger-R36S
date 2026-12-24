@@ -34,6 +34,12 @@ get_controls
 
 GAMEDIR="$(cd "$(dirname "$0")" && pwd)/fearandhunger"
 cd "$GAMEDIR" || exit 1
+# The logs of the last three sessions stay in oldlogs/, 1 is the newest.
+if [ -s log.txt ]; then
+  rm -rf oldlogs/3
+  for i in 2 1; do [ -d oldlogs/$i ] && mv oldlogs/$i oldlogs/$((i + 1)); done
+  mkdir -p oldlogs/1 && mv -f log.txt log-game.txt log-sys.txt oldlogs/1/ 2>/dev/null
+fi
 > "$GAMEDIR/log.txt" && exec > >(tee "$GAMEDIR/log.txt") 2>&1
 echo "Fear & Hunger launch $(date)"
 uname -a

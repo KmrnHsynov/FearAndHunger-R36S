@@ -99,6 +99,9 @@
         // Saving: the slot backup as a file copy and a faster LZString compressor, both
         // byte for byte the same output as MV's. 0 puts MV's own code back.
         fastSave:    process.env.FNH_FAST_SAVE !== '0',
+        // Saves that survive the power going off, and a backup that stays: see
+        // installSafeSave. 0 writes save files the way MV does.
+        safeSave:    process.env.FNH_SAFE_SAVE !== '0',
         // Saving and loading that leave the game's objects as V8 laid them out; MV's
         // own leaves them slow to read after every save and load (installFastJsonEx).
         // Same save files. 0 puts MV's own back.
@@ -541,6 +544,10 @@
         // shipped: any difference and the original stays.
         if (CFG.fastSave && typeof LZString !== 'undefined' && LZString.compress && LZString.compressToBase64) {
             installFastLZString();
+        }
+
+        if (CFG.safeSave && fs && typeof StorageManager !== 'undefined' && StorageManager.saveToLocalFile) {
+            installSafeSave();
         }
 
         // A save, a load and the battle plugins' deep copies used to leave the
@@ -2866,6 +2873,125 @@
             }, 30000);
         }
         log('music and ambience decoded as they play');
+    }
+
+    //-------------------------------------------------------------------------
+    // Save files that survive the power going off; see the call in the
+    // DOMContentLoaded handler.
+    //
+    // MV empties the save file and writes the new save into it, then deletes the
+    // backup. The card gets the data up to half a minute later, so a handheld switched
+    // off before that could be left with half a save and no backup. And when a save
+    // fails, on a full card for one, MV deletes the save file and puts the backup in
+    // its place, which may be an older one or none.
+    //
+    // Here a save goes to a file of its own (.tmp), is waited for until it is on the
+    // card, and then takes the old file's name: at any moment one of them is whole. The
+    // save before it stays as file<N>.rpgsave.bak. The backup is used when the save file
+    // is missing or damaged. The files hold the same bytes as before.
+    // FNH_SAFE_SAVE=0 turns this off.
+    //-------------------------------------------------------------------------
+    function installSafeSave() {
+        var S = StorageManager, saving = false, checked = false;
+
+        var onCard = function (file) {
+            var fd = fs.openSync(file, 'r');
+            try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        };
+        var write = function (file, data) {
+            var tmp = file + '.tmp';
+            try {
+                fs.writeFileSync(tmp, data);
+                onCard(tmp);
+                fs.renameSync(tmp, file);
+            } catch (e) {
+                try { fs.unlinkSync(tmp); } catch (e2) {}
+                throw e;
+            }
+            // The new name too. The save itself is written by now.
+            try { onCard(file); } catch (e) { log('save: ' + e); }
+        };
+        // What a save file is made of: base64, in full groups of four. A file cut off by
+        // the power has a hole of zeros at its end or is empty.
+        var whole = function (data) {
+            return data.length > 0 && data.length % 4 === 0 && data[data.length - 1] !== 0 && data[0] !== 0;
+        };
+        var keepCopy = function (file) {
+            if (!fs.existsSync(file)) return;
+            var data = fs.readFileSync(file);
+            if (whole(data)) write(file + '.bak', data);    // never a damaged file over a good backup
+        };
+        var read = function (file) {
+            try {
+                var json = LZString.decompressFromBase64(fs.readFileSync(file, { encoding: 'utf8' }));
+                var last = json ? json.charAt(json.length - 1) : '';
+                return last === '}' || last === ']' ? json : null;
+            } catch (e) { return null; }
+        };
+        // Once, before the first file is read: a save whose name was lost with the power
+        // gets its backup back.
+        var check = function () {
+            if (checked) return;
+            checked = true;
+            try {
+                var dir = S.localFileDirectoryPath();
+                if (!fs.existsSync(dir)) return;
+                fs.readdirSync(dir).forEach(function (name) {
+                    if (!/^[^.].*\.rpgsave\.bak$/.test(name)) return;
+                    var bak = dir + name, file = bak.slice(0, -4);
+                    if (fs.existsSync(file) || !read(bak)) return;
+                    write(file, fs.readFileSync(bak));
+                    log('save: ' + name.slice(0, -4) + ' was missing, its backup was put back');
+                });
+            } catch (e) { log('save: backups not checked, ' + e); }
+        };
+
+        S.saveToLocalFile = function (savefileId, json) {
+            var data = LZString.compressToBase64(json), t0 = performance.now();
+            var dir = this.localFileDirectoryPath(), file = this.localFilePath(savefileId);
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir);
+            // MV backs up the saves only, not the list of them and the options.
+            if (savefileId <= 0) try { keepCopy(file); } catch (e) { log('save: no backup, ' + e); }
+            write(file, data);
+            log('save: ' + file.replace(/^.*[\\\/]/, '') + ' on the card in ' + (performance.now() - t0).toFixed(0) + ' ms');
+        };
+        S.loadFromLocalFile = function (savefileId) {
+            check();
+            var file = this.localFilePath(savefileId), json = read(file);
+            if (json !== null) return json;
+            var bak = read(file + '.bak');
+            if (bak !== null) {
+                log('save: ' + file.replace(/^.*[\\\/]/, '') + ' cannot be read, using its backup');
+                return bak;
+            }
+            return LZString.decompressFromBase64(fs.existsSync(file) ? fs.readFileSync(file, { encoding: 'utf8' }) : null);
+        };
+
+        var _backup = S.backup, _clean = S.cleanBackup, _remove = S.remove, _restore = S.restoreBackup;
+        S.backup = function (savefileId) {
+            if (!this.isLocalMode()) return _backup.apply(this, arguments);
+            keepCopy(this.localFilePath(savefileId));
+        };
+        S.cleanBackup = function () {
+            if (!this.isLocalMode()) return _clean.apply(this, arguments);
+        };
+        // DataManager.saveGame's rescue. A save that failed has not touched the old file,
+        // so there is nothing to remove, and nothing to restore unless the file is gone.
+        var _saveGame = DataManager.saveGame;
+        DataManager.saveGame = function () {
+            saving = true;
+            try { return _saveGame.apply(this, arguments); } finally { saving = false; }
+        };
+        S.remove = function () {
+            if (saving && this.isLocalMode()) return;
+            return _remove.apply(this, arguments);
+        };
+        S.restoreBackup = function (savefileId) {
+            if (!this.isLocalMode()) return _restore.apply(this, arguments);
+            var file = this.localFilePath(savefileId);
+            if (!fs.existsSync(file) && read(file + '.bak')) write(file, fs.readFileSync(file + '.bak'));
+        };
+        log('saves: written beside the old file, which stays as a backup');
     }
 
     //-------------------------------------------------------------------------

@@ -62,6 +62,10 @@ The result is in `ports_out/`. Your game folder is not changed.
 
 ## Install
 
+If the game is already on the card, copy `fearandhunger/www/save` to your computer first
+and put it back at the end: a Mac's Finder deletes the old folder when you choose
+"Replace".
+
 1. Copy `ports_out/Fear & Hunger.sh` and the folder `ports_out/fearandhunger/` into the
    `ports` folder where your games are: `roms/ports`, or `roms2/ports` if the games are on
    a second card. On a PC, the games card shows up as `EASYROMS`.
@@ -72,13 +76,35 @@ The result is in `ports_out/`. Your game folder is not changed.
 Saves are in `fearandhunger/www/save` and work with the PC version in both directions.
 As in the game, you save at beds.
 
+The save before the last one in each slot is kept next to it, as `file1.rpgsave.bak` and so
+on, and the port uses it by itself if the save is missing or damaged. To go back to it
+yourself, delete `file1.rpgsave` and take `.bak` off the other's name. To delete a save for
+good, delete both.
+
 ### Updating
 
-For a newer version of this repository you don't need to build again. Copy
-`Fear & Hunger.sh` and the `fearandhunger` folder **from the repository** (not from
-`ports_out`) over the ones on the card. The repository's folder holds only the small
-files, so NW.js, the libraries, the game and your saves stay as they are.
-`settings.txt` is replaced too, so note any changes you made to it first.
+For a newer version of this repository you don't need to build again.
+
+> [!WARNING]
+> Do not copy the `fearandhunger` folder itself over the one on the card. On a Mac,
+> "Replace" in Finder deletes the old folder first, with the game and your saves in it.
+> Copy what is **inside** it, as below.
+
+1. Copy the card's `fearandhunger/www/save` folder to your computer, to be safe.
+2. Copy `Fear & Hunger.sh` from the repository into `ports`, over the old one.
+3. Open the repository's `fearandhunger` folder (not the one in `ports_out`), select
+   everything in it, and copy that into the card's `fearandhunger` folder. Replace the
+   files it asks about.
+
+Or in a terminal, in the repository's folder (`/Volumes/EASYROMS` is the card on a Mac):
+
+```sh
+cp "Fear & Hunger.sh" /Volumes/EASYROMS/ports/
+cp -R fearandhunger/. /Volumes/EASYROMS/ports/fearandhunger/
+```
+
+Those are only the port's small files, so NW.js, the libraries, the game and your saves
+stay as they are. `settings.txt` is replaced too, so note any changes you made to it first.
 
 ## Controls
 
@@ -116,6 +142,7 @@ back. The file has one `KEY=VALUE` per line, and it explains each one.
 | The tilemap uses 2 textures instead of 4; the last scene's textures are released when a new scene starts | `FNH_MEM_OPT=0` |
 | Unused textures are dropped after 120 frames instead of 600 | `FNH_TEXTURE_GC=600` |
 | Faster save compression and backup | `FNH_FAST_SAVE=0` |
+| A save is written to a new file, and takes the old one's place only once it is on the card. The save before it stays as a backup. Before, switching the handheld off within half a minute of saving could lose the save, and so could a full card | `FNH_SAFE_SAVE=0` |
 | Saving and loading no longer slow the game down. The game's own save code left it running at half speed after every save and load. Save files stay byte-for-byte the same | `FNH_SAVE_OBJECTS=0` |
 | Frames in which no game step ran are not drawn | `FNH_RENDER_IDLE=1` |
 | At most 2 game steps per drawn frame, so below 30 fps the game slows down slightly instead of jumping | `FNH_MAX_STEPS=0` |
@@ -158,15 +185,17 @@ Outside `patch.js`:
 
 ## Logs and problems
 
-Each start overwrites three logs in `fearandhunger/`:
+Each session writes three logs in `fearandhunger/`:
 
 - `log.txt`: the launcher and the engine.
 - `log-game.txt`: frame timings every 10 s.
 - `log-sys.txt`: temperature, clocks and memory every 2 s.
 
+The next start moves them to `fearandhunger/oldlogs/1`. The three sessions before the
+current one are kept, 1 is the newest.
+
 The last two are for measuring. To turn them off, delete the line `FNH_FRAMEPROF=1` from
-`settings.txt` and add `FNH_SYSMON=0`. If you report a problem, attach all three, copied
-right after the session.
+`settings.txt` and add `FNH_SYSMON=0`. If you report a problem, attach all three.
 
 | You see | What to do |
 |---|---|

@@ -174,3 +174,5 @@ cp "$HERE/Fear & Hunger.sh" "$OUT/Fear & Hunger.sh"
 du -sh "$PORT" | awk '{print "  port folder: " $1}'
 echo
 echo "Done. Copy 'Fear & Hunger.sh' and 'fearandhunger/' from $OUT into ports on the card."
+echo "If the game is already there, copy its fearandhunger/www/save to a safe place first:"
+echo "replacing the folder on a Mac deletes the old one, saves included."
