@@ -157,6 +157,7 @@ back. The file has one `KEY=VALUE` per line, and it explains each one.
 | Music and ambience are decoded a few seconds ahead instead of whole; a track took up to 25 MB and was decoded again after every fight. The samples are the same, every one | `FNH_MUSIC_STREAM=0` |
 | The map screen is kept while a menu or a fight is up instead of rebuilt, picture sprites are made when a picture is shown, and the picture behind a menu is copied straight from the screen | `FNH_KEEP_MAP=0` |
 | X and R2 have the torch, lucky coin and phase step; a quick tap during a slow frame is no longer lost | `FNH_BUTTONS=0` |
+| Fixes a crash in the game itself: if an enemy's script made it act just after the whole party had died (the yellow mage's ritual, for one), the game stopped with "Cannot read properties of null (reading 'scope')". Now it goes on to the game over | `FNH_CRASH_FIX=0` |
 
 Also in `settings.txt`, off by default: `FNH_SKIP_VIDEO=1` skips the 33-second intro
 video, and `FNH_AUDIO_LATENCY=playback` uses a larger audio buffer if the sound crackles.

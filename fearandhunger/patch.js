@@ -130,6 +130,9 @@
         // TerraxLighting work that changes nothing on screen (section 6). 0 leaves the
         // plugin exactly as shipped.
         eventOpt:    process.env.FNH_EVENT_OPT !== '0',
+        // A crash of the game's own, when a fight's script makes an enemy act after the
+        // whole party has died: see installForcedActionFix. 0 leaves it in.
+        crashFix:    process.env.FNH_CRASH_FIX !== '0',
         windowOpt:   process.env.FNH_WINDOW_OPT !== '0',
         lightOpt:    process.env.FNH_LIGHT_OPT !== '0',
         // Resolution of the light mask as a fraction of the screen. The mask is soft
@@ -962,6 +965,7 @@
         if (CFG.seCache) installSeCache();
         if (CFG.musicStream) installMusicStream();
         if (CFG.buttons) installButtons();
+        if (CFG.crashFix) installForcedActionFix();
 
         if (process.env.FNH_FRAMEPROF === '1') installFrameProfiler();
     });
@@ -2327,6 +2331,30 @@
             }
         }
         if (done.length) log(done.join(', '));
+    }
+
+    //-------------------------------------------------------------------------
+    // 9. A crash in the game itself
+    //
+    // HIME_EndPhaseTriggers lets a fight's scripts run on after the whole party has died,
+    // before the defeat. If one of them then makes an enemy use a skill on a random target
+    // (the yellow mage's ritual), there is nobody to pick: MV empties the action, starts it
+    // all the same, and the game stops with "Cannot read properties of null (reading
+    // 'scope')". An action emptied that way is not started here. The script goes on and
+    // the fight ends in defeat. FNH_CRASH_FIX=0 turns this off.
+    //-------------------------------------------------------------------------
+    function installForcedActionFix() {
+        if (typeof BattleManager === 'undefined' || !BattleManager.forceAction) return;
+        var _forceAction = BattleManager.forceAction;
+        BattleManager.forceAction = function (battler) {
+            var action = battler && battler.currentAction();
+            if (action && !action.item()) {
+                battler.clearActions();
+                log('fight script: a forced action without a target left out');
+                return;
+            }
+            return _forceAction.apply(this, arguments);
+        };
     }
 
     //-------------------------------------------------------------------------

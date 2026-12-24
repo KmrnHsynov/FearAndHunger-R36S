@@ -44,3 +44,4 @@ FNH_FRAMEPROF=1
 # FNH_MUSIC_STREAM=0          music and ambience decoded whole before they play
 # FNH_KEEP_MAP=0              map screen rebuilt after every menu and fight
 # FNH_BUTTONS=0               X and R2 without the torch, lucky coin and phase step
+# FNH_CRASH_FIX=0             the game's own crash when an enemy's script acts after the party died
