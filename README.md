@@ -20,14 +20,15 @@ but have not been tried.
 
 Frame rate on the device's screen (the target is 30):
 
-- Most maps: 28–32 fps.
-- A busy dungeon map with 350 events: 23–29 fps (the original port: 9–16).
-- The largest maps (about 390 events): 29–33 fps once the first half minute has passed.
-- Fights: 30 fps, with a slower second or two as each fight starts.
-- Menus: 35–48 fps.
+- Most maps: 35–47 fps.
+- A busy dungeon map with 360 events: 27–29 fps, with dips to 20–25 (the original port: 9–16).
+- The later areas with fog and screen effects: 30–45 fps. Ten maps too slow for the screen
+  effects are drawn without them.
+- Fights: 33–47 fps, with a slower second or two as each fight starts.
+- Menus: 47–58 fps.
 
-Measured over a 50-minute session, with the CPU slowed down by heat for most of it. The
-largest maps and fights were measured later, in shorter test runs.
+Maps, fights and menus were measured over a 74-minute session. The later areas and some of
+the fights were measured in short test runs only.
 
 ## What you need
 
@@ -138,6 +139,7 @@ back. The file has one `KEY=VALUE` per line, and it explains each one.
 | Event pages are refreshed at most every 250 ms (an event about to start is always up to date) | `FNH_REFRESH_MS=0` |
 | Event scripts whose run would change nothing are skipped | `FNH_EVENT_OPT=0` |
 | The light mask is drawn only for frames that are shown; the lighting plugin's text parsing is cached | `FNH_LIGHT_OPT=0` |
+| All lights drawn in one pass by the graphics chip, at half resolution (at most 5 of 255 different), instead of one by one on a canvas that is then copied | `FNH_LIGHT_GL=0`, `FNH_LIGHT_SCALE=1` |
 | Window backgrounds are painted once and shared | `FNH_WINDOW_OPT=0` |
 | The tilemap uses 2 textures instead of 4; the last scene's textures are released when a new scene starts | `FNH_MEM_OPT=0` |
 | Unused textures are dropped after 120 frames instead of 600 | `FNH_TEXTURE_GC=600` |
@@ -146,8 +148,9 @@ back. The file has one `KEY=VALUE` per line, and it explains each one.
 | Saving and loading no longer slow the game down. The game's own save code left it running at half speed after every save and load. Save files stay byte-for-byte the same | `FNH_SAVE_OBJECTS=0` |
 | Frames in which no game step ran are not drawn | `FNH_RENDER_IDLE=1` |
 | At most 2 game steps per drawn frame, so below 30 fps the game slows down slightly instead of jumping | `FNH_MAX_STEPS=0` |
-| Fullscreen shader filters off | `FNH_FILTERS=99` |
-| Fog layers off | `FNH_FOG=99` (all), `FNH_FOG=1` (one layer) |
+| Screen effects of the later areas (blurred corners, stronger colours, split colours) drawn in one pass instead of three, and left out on the maps that would drop below 30 fps with them; god rays off, they alone take over 200 ms a frame | `FNH_FILTERS=2` (on every map), `FNH_FILTERS=99` (god rays too), `FNH_FILTERS=0` (none) |
+| Passes over the whole screen that change nothing are left out (the tint filter without a tint, the window layer without a window, whatever a fight's background hides), and the light mask is redrawn only when a light has changed and left out where it is white all over. Shaders use full precision, which removes thin wrong lines between tiles | `FNH_GPU_OPT=0` |
+| Fog as in the original game, up to three layers | `FNH_FOG=0` (none), `FNH_FOG=1` (one layer) |
 | Audio decoded at 22 kHz | `FNH_AUDIO_HZ=0` |
 | The image cache holds 24 megapixels instead of 10, so coming back from a fight reloads nothing from the card | `FNH_CACHE_MP=10` |
 | Big pictures (fight sheets, tilesets, backgrounds) are decoded on background threads while a scene is set up | `FNH_DECODE=0` |

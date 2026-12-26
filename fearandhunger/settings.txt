@@ -8,9 +8,14 @@ FNH_CULL=2
 # Smallest gap in ms between two full event page refreshes; 0 refreshes as MV does.
 # An event that is about to start is always brought up to date first.
 FNH_REFRESH_MS=250
-# Fog layers per map (default 99 = all). Each layer is a full screen of additive
-# blending; 46 maps carry three. 1 keeps some atmosphere at a third of the cost.
-FNH_FOG=0
+# Fog layers per map: 99 = all, 0 = none. 46 maps carry three; together they cost
+# about 2-3 ms a frame.
+FNH_FOG=99
+# Effects of the later areas (blurred edges, colour split, stronger colours):
+# 0 = none, 1 = all but the god rays, and none on the maps where the R36S would drop
+# below 30 fps, 2 = on those maps too, 99 = god rays too (4 fps on the R36S).
+# The game's own Options menu has a switch for them as well (Filter Effects).
+FNH_FILTERS=1
 # Render resolution as a fraction of 816x624. Below 1 clips the name entry window.
 FNH_RENDER_SCALE=1
 # Most logic steps per drawn frame. 0 leaves the game's own catch-up loop alone.
@@ -23,12 +28,13 @@ FNH_FRAMEPROF=1
 # FNH_SYSMON=0
 
 # Try later, one at a time (delete the "# " in front):
-# FNH_LIGHT_SCALE=0.5         light mask at half resolution, softer light edges
 # FNH_AUDIO_LATENCY=playback  larger audio buffer, if sound crackles
 # FNH_SKIP_VIDEO=1            skip the 33 s intro video
 #
 # This port's own changes, each with a switch back to the game as shipped:
 # FNH_LIGHT_OPT=0             light mask redrawn on every logic step
+# FNH_LIGHT_GL=0              lights painted on a canvas instead of in one pass
+# FNH_LIGHT_SCALE=1           light mask at full resolution (port default 0.5)
 # FNH_EVENT_OPT=0             event scripts run in full on every logic step
 # FNH_WINDOW_OPT=0            window backgrounds repainted at every change
 # FNH_MEM_OPT=0               four tilemap textures, last scene's textures kept until idle
@@ -44,4 +50,5 @@ FNH_FRAMEPROF=1
 # FNH_MUSIC_STREAM=0          music and ambience decoded whole before they play
 # FNH_KEEP_MAP=0              map screen rebuilt after every menu and fight
 # FNH_BUTTONS=0               X and R2 without the torch, lucky coin and phase step
+# FNH_GPU_OPT=0               whole-screen passes that change nothing, and unchanged light masks, drawn anyway
 # FNH_CRASH_FIX=0             the game's own crash when an enemy's script acts after the party died

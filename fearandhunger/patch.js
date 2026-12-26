@@ -94,7 +94,10 @@
         // doing it - which is why 35 ms of a 37 ms frame had no owner. Off by default:
         // on the map where a witch drags you under, two zoomblurs and an rgbsplit cost
         // 14 fps against 21 without them, and that map is one of 37 using zoomblur.
-        // FNH_FILTERS=99 puts the game's own look back.
+        // That was before installFewerPasses. 1 draws them all but the god rays, which
+        // alone take over 200 ms a picture, and leaves them out on the maps that would
+        // drop below 30 fps; 2 draws them on those maps too. FNH_FILTERS=99 puts the
+        // game's own look back.
         filters:     parseInt(process.env.FNH_FILTERS || '0', 10),
         // Saving: the slot backup as a file copy and a faster LZString compressor, both
         // byte for byte the same output as MV's. 0 puts MV's own code back.
@@ -130,15 +133,20 @@
         // TerraxLighting work that changes nothing on screen (section 6). 0 leaves the
         // plugin exactly as shipped.
         eventOpt:    process.env.FNH_EVENT_OPT !== '0',
+        // Passes over the whole screen that change nothing in the picture are left out:
+        // see installFewerPasses. 0 draws them all.
+        gpuOpt:      process.env.FNH_GPU_OPT !== '0',
         // A crash of the game's own, when a fight's script makes an enemy act after the
         // whole party has died: see installForcedActionFix. 0 leaves it in.
         crashFix:    process.env.FNH_CRASH_FIX !== '0',
         windowOpt:   process.env.FNH_WINDOW_OPT !== '0',
         lightOpt:    process.env.FNH_LIGHT_OPT !== '0',
         // Resolution of the light mask as a fraction of the screen. The mask is soft
-        // gradients, so 0.5 looks nearly the same for a quarter of the pixels to fill and
-        // upload; hard edged tile lights would blur. 1 is the plugin's own resolution.
-        lightScale:  parseFloat(process.env.FNH_LIGHT_SCALE || '1'),
+        // gradients, so 0.5 (a quarter of the pixels) is at most 2 of 255 off; hard edged
+        // tile lights would blur. 1 is the plugin's own resolution.
+        lightScale:  parseFloat(process.env.FNH_LIGHT_SCALE || '0.5'),
+        // Lights drawn in one pass by the graphics chip instead of on a canvas.
+        lightGl:     process.env.FNH_LIGHT_GL !== '0',
         // AudioContext latencyHint: interactive, balanced, playback or seconds. Empty
         // keeps Chromium's default, the smallest buffer. Larger means fewer underruns
         // when the CPU is pegged, and sound effects that land a little later.
@@ -151,7 +159,7 @@
     // Counters the frame profiler reads, kept by the sections that do the work.
     var perf = {
         steps: 0, frames: 0, culledEv: 0, seenEv: 0, culledSpr: 0, refreshSkipped: 0,
-        keep: null, lightMs: 0, lightSkipped: 0, lightWrites: 0, staleStarts: 0, scriptsSkipped: 0
+        keep: null, lightMs: 0, lightSkipped: 0, lightSame: 0, lightWrites: 0, staleStarts: 0, scriptsSkipped: 0
     };
 
     // False during a logic step whose result the player will never see, because
@@ -686,6 +694,30 @@
             };
         }
 
+        // PIXI leaves out a filter that is not enabled. On the class, so that it holds for
+        // the filters a map's script makes anew and for ones that come with a save. On the
+        // maps in SLOW_MAPS the R36S stays below 30 fps with the effects, walking, and on
+        // those in SLOW_FIGHTS in fights.
+        if (CFG.filters >= 1 && CFG.filters < 99 && typeof PIXI !== 'undefined' && PIXI.filters) {
+            var SLOW_MAPS = [63, 80, 101, 124, 133, 134, 135, 136, 137, 138], SLOW_FIGHTS = [121];
+            var switchable = function (name, on) {
+                if (typeof PIXI.filters[name] !== 'function') return;
+                Object.defineProperty(PIXI.filters[name].prototype, 'enabled', {
+                    configurable: true,
+                    get: function () { return on() && this._fnhEnabled !== false; },
+                    set: function (value) { this._fnhEnabled = value; }
+                });
+            };
+            var fastMap = function () {
+                if (!$gameMap) return true;
+                var id = $gameMap.mapId();
+                return SLOW_MAPS.indexOf(id) < 0 && !($gameParty.inBattle() && SLOW_FIGHTS.indexOf(id) >= 0);
+            };
+            switchable('GodrayFilter', function () { return false; });
+            if (CFG.filters < 2) ['ZoomBlurFilter', 'AdjustmentFilter', 'RGBSplitFilter'].forEach(function (name) { switchable(name, fastMap); });
+            log('fullscreen filters: all but the god rays' + (CFG.filters < 2 ? ', none on ' + SLOW_MAPS.length + ' slow maps' : ''));
+        }
+
         // Fog layers above the cap are built as usual and then left out of the render
         // pass. Hiding rather than skipping creation keeps VE_FogAndOverlay's own
         // bookkeeping intact: it compares a sprite's blend mode and z against the map
@@ -966,6 +998,7 @@
         if (CFG.musicStream) installMusicStream();
         if (CFG.buttons) installButtons();
         if (CFG.crashFix) installForcedActionFix();
+        if (CFG.gpuOpt) installFewerPasses();
 
         if (process.env.FNH_FRAMEPROF === '1') installFrameProfiler();
     });
@@ -2105,9 +2138,146 @@
     //    slots of the same array. The plugin's map change block, which looks at every
     //    event, still gets the whole list, and so does any map whose note says
     //    daynight, where the plugin's loop does work for non-light events too;
-    //  - the mask sprite is reused instead of allocated every step.
-    // FNH_LIGHT_SCALE below 1 is the one visible trade, and it is off unless set.
+    //  - the mask sprite is reused instead of allocated every step;
+    //  - a mask that would come out the same as the last one is not painted and uploaded
+    //    again (FNH_GPU_OPT). A light flickers in one frame of eight, at random: the dice
+    //    are rolled here, and a frame with a flicker is always painted;
+    //  - a mask that is white all over is neither painted nor drawn (FNH_GPU_OPT): it is
+    //    multiplied with the picture and changes nothing. The bright later areas are lit by
+    //    three lights of 2500 pixels each, screens full of gradient that add up to white,
+    //    19 ms of a frame on map 27.
+    //  - the lights are drawn in one pass of the graphics chip (lightPainter). On a canvas
+    //    each light is a pass of its own and the result is copied into a texture: 12 ms of
+    //    a frame on map 100, and slower still with the canvas painted by the processor.
+    // FNH_LIGHT_GL=0 paints on the canvas, FNH_LIGHT_SCALE=1 in the plugin's resolution.
     //-------------------------------------------------------------------------
+    // Paints a list of the light plugin's drawing calls into a texture. The plugin's own
+    // functions run against a stand-in for the canvas that takes down rectangles and round
+    // gradients; if they ask for anything else, paint() says no and the canvas is used.
+    var lightPainter = (function () {
+        var SIZE = 13, data = new Float32Array(SIZE * 6 * 64), count = 0, clear = null, fits = true;
+        var tex = null, shader = null, buffer = null, vao = null, made = null;
+        var named = { black: [0, 0, 0], white: [1, 1, 1] }, known = Object.create(null);
+        var color = function (c) {
+            if (named[c]) return named[c];
+            if (known[c]) return known[c];
+            var m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(c);
+            return m ? (known[c] = [parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255]) : null;
+        };
+        var pen = {
+            globalCompositeOperation: '', fillStyle: null,
+            save: function () {}, restore: function () {},
+            createRadialGradient: function (x0, y0, r0, x1, y1, r1) {
+                if (x0 !== x1 || y0 !== y1 || !(r0 >= 0) || !(r1 >= r0)) fits = false;
+                return { x: x0, y: y0, from: r0, to: r1, stops: [], addColorStop: function (at, c) { this.stops.push([Number(at), color(c)]); } };
+            },
+            fillRect: function (x, y, w, h) {
+                var g = this.fillStyle, flat = typeof g === 'string' ? color(g) : null;
+                x = Number(x); y = Number(y); w = Number(w); h = Number(h);
+                if (!fits || !(w >= 0) || !(h >= 0) || isNaN(x + y)) { fits = false; return; }
+                if (!count && !clear) {
+                    // First the whole canvas is filled.
+                    if (flat && this.globalCompositeOperation === 'source-over' && x <= 0 && y <= 0 && x + w >= full[0] && y + h >= full[1]) clear = flat;
+                    else fits = false;
+                    return;
+                }
+                if (this.globalCompositeOperation !== 'lighter') { fits = false; return; }
+                var first = flat, second = flat, at = 0, from = 1e6, inv = 1, cx = x, cy = y;
+                if (!flat) {
+                    var st = g && g.stops, last = st && st[st.length - 1];
+                    if (!st || st.length < 2 || st.length > 3 || last[0] !== 1 || !last[1] || last[1][0] + last[1][1] + last[1][2] > 0 ||
+                            st[0][0] !== 0 || !st[0][1] || (st.length === 3 && (!st[1][1] || !(st[1][0] >= 0 && st[1][0] < 1)))) { fits = false; return; }
+                    if (g.from === g.to) return;    // draws nothing on a canvas
+                    first = st[0][1];
+                    second = st.length === 3 ? st[1][1] : first;
+                    at = st.length === 3 ? st[1][0] : 0;
+                    from = g.from; inv = 1 / (g.to - g.from); cx = g.x; cy = g.y;
+                }
+                if ((count + 1) * SIZE * 6 > data.length) { var more = new Float32Array(data.length * 2); more.set(data); data = more; }
+                var k = count++ * SIZE * 6;
+                for (var i = 0; i < 6; i++) {
+                    var px = i === 1 || i === 2 || i === 4 ? x + w : x, py = i === 2 || i === 4 || i === 5 ? y + h : y;
+                    data[k++] = px; data[k++] = py;
+                    data[k++] = px - cx; data[k++] = py - cy;
+                    data[k++] = from; data[k++] = inv; data[k++] = at;
+                    data[k++] = first[0]; data[k++] = first[1]; data[k++] = first[2];
+                    data[k++] = second[0]; data[k++] = second[1]; data[k++] = second[2];
+                }
+            }
+        };
+        ['beginPath', 'closePath', 'moveTo', 'lineTo', 'arc', 'fill', 'stroke', 'drawImage', 'clearRect', 'translate', 'rotate', 'scale']
+            .forEach(function (name) { pen[name] = function () { fits = false; }; });
+        var full = [0, 0], sheet = null;
+
+        var prepare = function (r, w, h) {
+            if (made !== r.gl) {
+                var gl = made = r.gl;
+                tex = null;
+                shader = new PIXI.Shader(gl, [
+                    'precision highp float;',
+                    'attribute vec2 aPlace;', 'attribute vec2 aFrom;', 'attribute vec3 aShape;', 'attribute vec3 aFirst;', 'attribute vec3 aSecond;',
+                    'uniform vec2 size;',
+                    'varying vec2 vFrom;', 'varying vec3 vShape;', 'varying vec3 vFirst;', 'varying vec3 vSecond;',
+                    'void main(void) {',
+                    '    gl_Position = vec4(aPlace * size - 1.0, 0.0, 1.0);',
+                    '    vFrom = aFrom; vShape = aShape; vFirst = aFirst; vSecond = aSecond;',
+                    '}'].join('\n'), [
+                    'precision highp float;',
+                    'varying vec2 vFrom;', 'varying vec3 vShape;', 'varying vec3 vFirst;', 'varying vec3 vSecond;',
+                    'void main(void) {',
+                    '    float t = (length(vFrom) - vShape.x) * vShape.y;',
+                    '    vec3 c = t <= 0.0 ? vFirst : t < vShape.z ? mix(vFirst, vSecond, t / vShape.z) : vSecond * max(0.0, (1.0 - t) / (1.0 - vShape.z));',
+                    '    gl_FragColor = vec4(c, 1.0);',
+                    '}'].join('\n'));
+                buffer = PIXI.glCore.GLBuffer.createVertexBuffer(gl, null, gl.STREAM_DRAW);
+                vao = r.createVao();
+                var at = 0;
+                [['aPlace', 2], ['aFrom', 2], ['aShape', 3], ['aFirst', 3], ['aSecond', 3]].forEach(function (a) {
+                    vao.addAttribute(buffer, shader.attributes[a[0]], gl.FLOAT, false, SIZE * 4, at * 4);
+                    at += a[1];
+                });
+            }
+            if (!tex || tex.width !== w || tex.height !== h) {
+                if (tex) tex.destroy(true);
+                tex = PIXI.RenderTexture.create(w, h, PIXI.SCALE_MODES.LINEAR, 1);
+            }
+        };
+
+        return {
+            owner: null,
+            texture: function () { return tex; },
+            // list: {draw, args, mode}, run through each(); w, h: the texture; scale: its size against the canvas
+            paint: function (each, w, h, scale) {
+                var r = Graphics._renderer;
+                if (!r || !r.gl || !Graphics.isWebGL() || !PIXI.glCore || !PIXI.Shader || r.gl.isContextLost()) return null;
+                full[0] = w / scale; full[1] = h / scale;
+                // the canvas is rounded up to whole pixels
+                full[0] = Math.floor(full[0] - 1 / scale + 1e-6); full[1] = Math.floor(full[1] - 1 / scale + 1e-6);
+                if (!sheet) {
+                    sheet = Object.create(Bitmap.prototype);
+                    Object.defineProperty(sheet, '_context', { value: pen });
+                    sheet._setDirty = function () {};
+                }
+                count = 0; clear = null; fits = true;
+                each(sheet, pen);
+                if (!fits || !clear) return null;
+                prepare(r, w, h);
+                r.setObjectRenderer(r.emptyRenderer);
+                r.bindRenderTexture(tex);
+                r._activeRenderTarget.clear([clear[0], clear[1], clear[2], 1]);
+                if (count) {
+                    r.bindShader(shader, false);
+                    shader.uniforms.size = [2 * scale / w, 2 * scale / h];
+                    r.state.setBlendMode(PIXI.BLEND_MODES.ADD);
+                    r.bindVao(vao);
+                    buffer.upload(data.subarray(0, count * SIZE * 6), 0);
+                    vao.draw(r.gl.TRIANGLES, count * 6, 0);
+                }
+                return tex.baseTexture;
+            }
+        };
+    })();
+
     function installLightmaskWork() {
         if (typeof Spriteset_Map === 'undefined' || !Spriteset_Map.prototype.createLightmask) return;
         var LIGHT_NOTES = Object.create(null);
@@ -2158,7 +2328,9 @@
                 if (view) $dataMap.events = view;
                 inMask = true;
                 try {
-                    return _updateMask.apply(this, arguments);
+                    var r = _updateMask.apply(this, arguments);
+                    if (this._maskBitmap && this._maskBitmap._fnhPaint) this._maskBitmap._fnhPaint();
+                    return r;
                 } finally {
                     inMask = false;
                     if (view) $dataMap.events = all;
@@ -2206,14 +2378,111 @@
                 lm._maskBitmap = bmp = small;
                 lm._fnhScale = 1 / s;
             }
+            var draws = {};
             DRAWS.forEach(function (name) {
-                var draw = bmp[name];
+                var draw = draws[name] = bmp[name];
                 if (typeof draw !== 'function') return;
                 bmp[name] = function () {
                     if (!drawThisStep) { perf.lightSkipped++; return; }
-                    return draw.apply(this, arguments);
+                    if (!CFG.gpuOpt || !inMask) { last = null; return draw.apply(this, arguments); }
+                    var args = Array.prototype.slice.call(arguments), flickers = false;
+                    if (name === 'radialgradientFillRect' && args[6] == true) {
+                        flickers = Math.random() * 8 < 1;
+                        if (!flickers) args[6] = false;
+                    }
+                    // The flashlight's density is not among its arguments; one more does no harm.
+                    if (name === 'radialgradientFillRect2') args.push($gameVariables.valueFlashlightDensity && $gameVariables.valueFlashlightDensity());
+                    calls.push({ draw: draw, args: args, flickers: flickers, mode: this._context.globalCompositeOperation });
                 };
             });
+            var calls = [], last = null, canvasBase = null;
+            // With the lights from lightPainter there is nothing to upload from the canvas.
+            bmp.checkDirty = function () {
+                if (this.__baseTexture && this.__baseTexture._glRenderTargets) this._dirty = false;
+                else Bitmap.prototype.checkDirty.call(this);
+            };
+            var same = function (a, b) {
+                if (!b || a.length !== b.length) return false;
+                for (var i = 0; i < a.length; i++) {
+                    var p = a[i], q = b[i];
+                    if (p.flickers || q.flickers || p.draw !== q.draw || p.mode !== q.mode || p.args.length !== q.args.length) return false;
+                    for (var k = 0; k < p.args.length; k++) if (p.args[k] !== q.args[k]) return false;
+                }
+                return true;
+            };
+            // The lights are added up from black. One light falls from its colour at r1 to
+            // black at r2 (or is brighter than that), so over the whole canvas a sum of them
+            // is lowest in one of the corners. Lights that do not reach all of the canvas
+            // are not counted, nor is anything else that only adds.
+            var isWhite = function (list) {
+                if (list.length < 2 || list[0].mode !== 'source-over') return false;
+                var full = lm._fnhScale || 1, w = bmp.width * full, h = bmp.height * full, sum = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], n = 0;
+                var g = $gameVariables, less = 8, darker = 6;
+                if (g.valueFireRadiusSave) less = Math.max(less, Number(g.valueFireRadiusSave()) + 1 || 0);
+                if (g.valueFireColorshiftSave) darker = Math.max(darker, Number(g.valueFireColorshiftSave()) / 2 + 1 || 0);
+                for (var i = 1; i < list.length; i++) {
+                    var c = list[i], a = c.args;
+                    if (c.mode !== 'lighter') return false;
+                    if (c.draw !== draws.radialgradientFillRect || Number(a[8] || 0) !== 0 || a[5] !== 'black') continue;
+                    var m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(a[4]);
+                    var r1 = Number(a[2]), r2 = Number(a[3]) - (c.flickers ? less : 0);
+                    if (!m || !(r2 > r1)) continue;
+                    var part = [], reaches = true;
+                    for (var k = 0; k < 4 && reaches; k++) {
+                        var dx = (k & 1 ? w : 0) - a[0], dy = (k & 2 ? h : 0) - a[1];
+                        var share = 1 - Math.max(0, Math.sqrt(dx * dx + dy * dy) - r1) / (r2 - r1);
+                        if (!(share > 0)) reaches = false;
+                        for (var j = 0; j < 3; j++) {
+                            part.push((parseInt(m[j + 1], 16) - (c.flickers && j === 1 ? darker : 0)) * Math.min(1, share));
+                        }
+                    }
+                    if (!reaches) continue;
+                    n++;
+                    for (j = 0; j < 12; j++) sum[j] += part[j];
+                }
+                // Each light is rounded to whole steps of colour.
+                for (i = 0; i < 12; i++) if (!(sum[i] >= 255 + 2 * n)) return false;
+                return n > 0;
+            };
+            bmp._fnhPaint = function () {
+                if (!calls.length) return;
+                var list = calls, random = Math.random;
+                calls = [];
+                if (isWhite(list)) { last = null; lm.renderable = false; perf.lightSame++; return; }
+                lm.renderable = true;
+                if (bmp.__baseTexture !== canvasBase && lightPainter.owner !== lm) last = null;
+                if (same(list, last)) { perf.lightSame++; return; }
+                last = null;
+                var each = function (bitmap, ctx) {
+                    var mode = ctx.globalCompositeOperation;
+                    try {
+                        for (var i = 0; i < list.length; i++) {
+                            ctx.globalCompositeOperation = list[i].mode;
+                            // The plugin rolls the dice itself: its first throw is made to hit.
+                            if (list[i].flickers) Math.random = function () { Math.random = random; return 0; };
+                            list[i].draw.apply(bitmap, list[i].args);
+                        }
+                    } finally {
+                        Math.random = random;
+                        ctx.globalCompositeOperation = mode;
+                    }
+                };
+                if (!canvasBase) canvasBase = bmp._baseTexture;
+                var base = CFG.lightGl ? lightPainter.paint(each, bmp.width, bmp.height, 1 / (lm._fnhScale || 1)) : null;
+                if (base) {
+                    lightPainter.owner = lm;
+                    bmp._dirty = false;
+                } else {
+                    if (lightPainter.owner === lm) lightPainter.owner = null;
+                    each(this, this._context);
+                    base = canvasBase;
+                }
+                if (bmp.__baseTexture !== base) {
+                    bmp.__baseTexture = base;
+                    lm._sprites.forEach(function (sprite) { sprite._refresh(); });
+                }
+                last = list;
+            };
         };
 
         var _createLightmask = Spriteset_Map.prototype.createLightmask;
@@ -2331,6 +2600,303 @@
             }
         }
         if (done.length) log(done.join(', '));
+    }
+
+    //-------------------------------------------------------------------------
+    // 10. Drawing nothing for nothing
+    //
+    // The R36S's graphics chip has one core, and at 30 frames a second it was over 90%
+    // busy: about 30 ms for every picture. Half of that in fights, a third on maps, went
+    // into passes over the whole screen that leave the picture as it is. Left out here:
+    //
+    // - The screen tint. MV draws the map or the fight into a texture and from there
+    //   through a colour filter to the screen, with no tint set as well.
+    // - The windows' own texture when no window is open. With windows open it covers only
+    //   the rows they are in.
+    // - The distant background (parallax) of maps that have none, and the black sheet
+    //   under the map: the screen is cleared to black anyway.
+    // - In fights, what lies behind a background picture without transparency: the
+    //   snapshot of the map, the first background picture and the black sheet.
+    //
+    // Without the detour through a texture, thin wrong lines showed up at the edges of
+    // some tiles. They were there before, in other places: PIXI asks for 16-bit numbers in
+    // its pixel shaders, and on this chip those cannot tell two neighbouring pixels of a
+    // 2048x2048 tile texture apart. PC graphics cards use 32 bits whatever is asked for.
+    // - The effects of the later areas (FNH_FILTERS): blurred corners, stronger colours and
+    //   split colours are drawn in one pass instead of three, see mergeEffects.
+    // FNH_GPU_OPT=0 turns this off.
+    //-------------------------------------------------------------------------
+    // Three of the game's effects follow each other on the same layer, and each copies the
+    // whole screen once more. The colour split reads the picture in four places a fraction
+    // of a pixel apart; the colour change is a sum on each pixel, so it can be done on those
+    // four; and the blur changes only the corners, where the four places are blurred at once.
+    // The game's blur reads up to 32 places for each pixel however short the smear is, and
+    // was the most expensive of all (45 ms on the dream maps): here it is one read for every
+    // 3.5 pixels of smear, at least four. Its grain falls a little differently for that;
+    // everything else is the same sum.
+    function mergeEffects() {
+        var fm = Graphics._renderer && Graphics._renderer.filterManager, F = PIXI.filters;
+        var proto = fm && Object.getPrototypeOf(fm);
+        if (!proto || !proto.pushFilter || !F || !F.ZoomBlurFilter || !F.AdjustmentFilter || !F.RGBSplitFilter) return;
+        // Few sums per pixel count more than few reads on this chip: places and constants are
+        // worked out once a picture, and colours use 16-bit numbers.
+        var VERTEX = [
+            'attribute vec2 aVertexPosition;',
+            'attribute vec2 aTextureCoord;',
+            'uniform mat3 projectionMatrix;',
+            'uniform vec2 red;',
+            'uniform vec2 green;',
+            'uniform vec2 blue;',
+            'varying vec2 vRed;',
+            'varying vec2 vGreen;',
+            'varying vec2 vBlue;',
+            'varying vec2 vPlace;',
+            'void main(void) {',
+            '    gl_Position = vec4((projectionMatrix * vec3(aVertexPosition, 1.0)).xy, 0.0, 1.0);',
+            '    vPlace = aTextureCoord;',
+            '    vRed = aTextureCoord + red;',
+            '    vGreen = aTextureCoord + green;',
+            '    vBlue = aTextureCoord + blue;',
+            '}'].join('\n');
+        var SRC = [
+            'varying vec2 vRed;',
+            'varying vec2 vGreen;',
+            'varying vec2 vBlue;',
+            'varying vec2 vPlace;',
+            'uniform sampler2D uSampler;',
+            'uniform vec2 blurCenter;',
+            'uniform vec4 blurAt;',       // begins (squared), begins, 1 / width of the edge, height / width
+            'uniform vec2 blurBy;',       // strength, places to read for a smear of 1
+            'uniform vec3 mixing;',
+            'uniform vec3 colors;',
+            // one colour of a pixel: some of the grey, some of the colour, contrast
+            'mediump float one(mediump vec4 c, mediump float own) {',
+            '    mediump vec3 m = mixing;',
+            '    return m.x * c.a + m.y * dot(vec3(.2125, .7154, .0721), c.rgb) + m.z * own;',
+            '}',
+            'void main(void) {',
+            '    mediump vec4 cr, cg, cb;',
+            '    mediump float solid;',    // the split leaves the transparency where it was
+            '    vec2 dir = blurCenter - vPlace;',
+            '    vec2 even = vec2(dir.x, dir.y * blurAt.w);',
+            '    float far = dot(even, even);',
+            '    if (far <= blurAt.x) {',
+            '        cg = texture2D(uSampler, vGreen);',
+            '#ifdef SPLIT',
+            '        cr = texture2D(uSampler, vRed);',
+            '        cb = texture2D(uSampler, vBlue);',
+            '        solid = texture2D(uSampler, vPlace).a;',
+            '#else',
+            '        cr = cg; cb = cg; solid = cg.a;',
+            '#endif',
+            '    } else {',
+            '        far = sqrt(far);',
+            '        float share = min(1.0, (far - blurAt.y) * blurAt.z);',
+            '        float reads = min(floor(32.0 * share) + 2.0, 32.0), reach = reads / 32.0;',
+            '        float some = min(reads, max(4.0, ceil(far * share * reach * blurBy.y)));',
+            '        float part = reach / some;',
+            '        float at = part * fract(sin(mod(dot(vPlace, vec2(12.9898, 78.233)), 3.14159)) * 43758.5453);',
+            '        dir *= blurBy.x * share;',
+            '        vec2 go = dir * part, off = dir * at;',
+            '        mediump float total = 0.0;',
+            '        cr = vec4(0.0); cg = vec4(0.0); cb = vec4(0.0);',
+            '        for (int t = 0; t < 32; t++) {',
+            '            mediump float weight = at - at * at;',
+            '            cg += texture2D(uSampler, vGreen + off) * weight;',
+            '#ifdef SPLIT',
+            '            cr += texture2D(uSampler, vRed + off) * weight;',
+            '            cb += texture2D(uSampler, vBlue + off) * weight;',
+            '#endif',
+            '            total += weight;',
+            '            some -= 1.0;',
+            '            if (some < 0.5) break;',
+            '            off += go;',
+            '            at += part;',
+            '        }',
+            '        total = 1.0 / total;',
+            '        cg *= total;',
+            '#ifdef SPLIT',
+            '        cr *= total; cb *= total;',
+            '        solid = (cr.a + cg.a + cb.a) / 3.0;',
+            '#else',
+            '        cr = cg; cb = cg; solid = cg.a;',
+            '#endif',
+            '    }',
+            '    gl_FragColor = vec4(vec3(one(cr, cr.r), one(cg, cg.g), one(cb, cb.b)) * colors, solid);',
+            '}'].join('\n');
+        var ZERO = [0, 0], made = { split: [], plain: [] }, used = { split: 0, plain: 0 }, frame = -1;
+        var usual = function (f) { return f.blendMode === 0 && f.resolution === 1; };
+        var isBlur = function (f) { return f instanceof F.ZoomBlurFilter && usual(f) && f.radius < 0 && f.innerRadius > 0; };
+        var isColor = function (f) { return f instanceof F.AdjustmentFilter && usual(f) && f.gamma === 1 && f.alpha === 1; };
+        var isSplit = function (f) { return f instanceof F.RGBSplitFilter && usual(f); };
+        var one = function (blur, color, split) {
+            if (frame !== Graphics._renderer.textureGC.count) { frame = Graphics._renderer.textureGC.count; used.split = used.plain = 0; }
+            var kind = split ? 'split' : 'plain', first = blur || color || split;
+            var m = made[kind][used[kind]];
+            if (!m) m = made[kind][used[kind]] = new PIXI.Filter(VERTEX, (split ? '#define SPLIT\n' : '') + SRC);
+            used[kind]++;
+            // PIXI goes by the first filter of a layer for these.
+            m.autoFit = first.autoFit;
+            m.padding = first.padding;
+            m.apply = function (manager, input, output, clear) {
+                var u = this.uniforms, w = input.size.width, h = input.size.height;
+                var part = function (v) { return [v[0] / w, v[1] / h]; };
+                var from = blur ? blur.innerRadius * 0.85 / w : 0, edge = blur ? blur.innerRadius * 0.3 / w : 1;
+                // The blur begins where the game's would read more than one place.
+                var begins = from + edge / 32;
+                u.blurCenter = blur ? part(blur.center) : ZERO;
+                u.blurAt = [blur ? begins * begins : 1e9, from, 1 / edge, h / w];
+                u.blurBy = blur ? [blur.strength, blur.strength * w / 3.5] : ZERO;
+                var sat = color ? color.saturation : 1, con = color ? color.contrast : 1, bri = color ? color.brightness : 1;
+                u.mixing = [0.5 * (1 - con), con * (1 - sat), con * sat];
+                u.colors = color ? [color.red * bri, color.green * bri, color.blue * bri] : [1, 1, 1];
+                u.red = split ? part(split.red) : ZERO;
+                u.green = split ? part(split.green) : ZERO;
+                u.blue = split ? part(split.blue) : ZERO;
+                manager.applyFilter(this, input, output, clear);
+            };
+            return m;
+        };
+        var merge = function (filters) {
+            var out = [];
+            for (var i = 0; i < filters.length;) {
+                var k = i, blur = null, color = null, split = null;
+                if (isBlur(filters[k])) blur = filters[k++];
+                if (k < filters.length && isColor(filters[k])) color = filters[k++];
+                if (k < filters.length && isSplit(filters[k])) split = filters[k++];
+                if (k - i > 1 || blur) { out.push(one(blur, color, split)); i = k; } else out.push(filters[i++]);
+            }
+            return out;
+        };
+        var _pushFilter = proto.pushFilter;
+        proto.pushFilter = function (target, filters) {
+            var list = merge(filters);
+            return _pushFilter.call(this, target, list);
+        };
+        log('screen effects drawn in one pass');
+    }
+
+    function installFewerPasses() {
+        if (typeof Spriteset_Base === 'undefined' || typeof WindowLayer === 'undefined' ||
+                !WindowLayer.prototype.renderWebGL || !WindowLayer.prototype._maskWindow) return;
+
+        if (PIXI.settings && PIXI.settings.PRECISION_FRAGMENT === 'mediump') PIXI.settings.PRECISION_FRAGMENT = 'highp';
+
+        var clearsToBlack = function () {
+            var r = Graphics._renderer, c = r && r._backgroundColorRgba;
+            return !!c && r.clearBeforeRender && r.resolution === 1 && !c[0] && !c[1] && !c[2] && c[3] === 1;
+        };
+        var neutral = function (s) {
+            var t = s._tone;
+            return !!t && !t[0] && !t[1] && !t[2] && !t[3];
+        };
+        var tone = function (s) {
+            if (!s._toneFilter) return;
+            s._toneFilter.enabled = !neutral(s);
+            // The game's own effects on this layer need the black under it.
+            var effects = s._baseSprite && s._baseSprite.filters;
+            var plain = !effects || effects.every(function (f) { return f === s._toneFilter || !f.enabled; });
+            if (s._blackScreen) s._blackScreen.renderable = !(neutral(s) && plain && clearsToBlack());
+        };
+        var _update = Spriteset_Base.prototype.update, merged = CFG.filters < 1;
+        Spriteset_Base.prototype.update = function () {
+            var r = _update.apply(this, arguments);
+            if (!merged && Graphics.isWebGL()) { merged = true; mergeEffects(); }
+            tone(this);
+            return r;
+        };
+
+        // Snapshots (behind menus and fights) are drawn into an empty, transparent texture:
+        // those get everything, as in MV.
+        var _snap = Bitmap.snap;
+        Bitmap.snap = function (stage) {
+            var s = stage && stage._spriteset;
+            if (!s || !s._toneFilter) return _snap.apply(this, arguments);
+            var parts = [s._blackScreen, s._parallax, s._backgroundSprite, s._back1Sprite].filter(Boolean);
+            var were = parts.map(function (o) { return o.renderable; }), on = s._toneFilter.enabled;
+            parts.forEach(function (o) { o.renderable = true; });
+            s._toneFilter.enabled = true;
+            try { return _snap.apply(this, arguments); } finally {
+                parts.forEach(function (o, i) { o.renderable = were[i]; });
+                s._toneFilter.enabled = on;
+            }
+        };
+
+        if (typeof Spriteset_Map !== 'undefined' && Spriteset_Map.prototype.updateParallax) {
+            var _updateParallax = Spriteset_Map.prototype.updateParallax;
+            Spriteset_Map.prototype.updateParallax = function () {
+                var r = _updateParallax.apply(this, arguments);
+                if (this._parallax) this._parallax.renderable = this._parallaxName !== '';
+                return r;
+            };
+        }
+
+        // A PNG without an alpha channel and without a transparent colour hides all that is
+        // under it. Its header says so.
+        var solid = new Map();
+        var isSolid = function (url) {
+            if (!url) return false;
+            if (!solid.has(url)) {
+                solid.set(url, false);
+                try {
+                    var file = require('path').join(process.cwd(), 'www', decodeURIComponent(url));
+                    fs.readFile(file, function (err, d) {
+                        if (err || d.length < 33 || d.readUInt32BE(0) !== 0x89504e47) return;
+                        var type = d[25], end = d.indexOf('IDAT');
+                        solid.set(url, (type === 0 || type === 2) && end > 0 && d.subarray(0, end).indexOf('tRNS') < 0);
+                    });
+                } catch (e) {}
+            }
+            return solid.get(url);
+        };
+        if (typeof Spriteset_Battle !== 'undefined') {
+            var _updateBattle = Spriteset_Battle.prototype.update;
+            Spriteset_Battle.prototype.update = function () {
+                var r = _updateBattle.apply(this, arguments);
+                var back = this._back2Sprite, first = this._back1Sprite, field = this._battleField, base = this._baseSprite;
+                if (!back || !first || !field || !this._backgroundSprite) return r;
+                var b = back.bitmap;
+                var plain = function (o) { return o.visible && o.alpha === 1 && o.scale.x === 1 && o.scale.y === 1 && !o.rotation; };
+                var x = this.x + base.x + field.x + back.x, y = this.y + base.y + field.y + back.y;
+                var covers = !!b && isSolid(b._url) && b.isReady() && !b.isError() && b.width > 1 &&
+                    plain(this) && plain(base) && plain(field) && plain(back) && back.blendMode === 0 &&
+                    back.parent === field && first.parent === field && field.parent === base &&
+                    field.children.indexOf(first) < field.children.indexOf(back) &&
+                    x <= 0 && y <= 0 && x + back.width >= Graphics.width && y + back.height >= Graphics.height;
+                this._backgroundSprite.renderable = first.renderable = !covers;
+                if (covers && this._blackScreen) this._blackScreen.renderable = false;   // hidden by a solid picture
+                return r;
+            };
+        }
+
+        var _renderWebGL = WindowLayer.prototype.renderWebGL;
+        var rows = new PIXI.Rectangle();
+        WindowLayer.prototype.renderWebGL = function (renderer) {
+            var list = this.children, top = Infinity, bottom = -Infinity, i, c;
+            if (!this.visible || !this.renderable || !list.length) return;
+            for (i = 0; i < list.length; i++) {
+                c = list[i];
+                if (!c._isWindow || !c.visible || !(c.openness > 0)) continue;
+                var b = c.getBounds(true);
+                top = Math.min(top, this.y + c.y, b.y);
+                bottom = Math.max(bottom, this.y + c.y + c.height, b.y + b.height);
+            }
+            if (top > bottom) {
+                renderer.flush();
+                renderer.maskManager.popScissorMask();
+                for (i = 0; i < list.length; i++) if (!list[i]._isWindow) list[i].renderWebGL(renderer);
+                return;
+            }
+            // MV sets filterArea to the layer's own size first thing: that size is lent out.
+            var y = this.y, h = this._height;
+            top = Math.max(y, Math.floor(top) - 1);
+            bottom = Math.min(y + h, Math.ceil(bottom) + 1);
+            if (!(bottom > top) || this.filterArea.copy !== PIXI.Rectangle.prototype.copy) return _renderWebGL.apply(this, arguments);
+            rows.x = this.x; rows.y = top; rows.width = this._width; rows.height = bottom - top;
+            this.filterArea.copy = function () { return PIXI.Rectangle.prototype.copy.call(this, rows); };
+            try { return _renderWebGL.apply(this, arguments); } finally { delete this.filterArea.copy; }
+        };
+        log('full-screen passes that change nothing are left out');
     }
 
     //-------------------------------------------------------------------------
@@ -3524,6 +4090,7 @@
                     ' refreshes=' + Math.max(0, refreshCalls - perf.refreshSkipped) + '/' + refreshCalls +
                     ' staleStarts=' + perf.staleStarts + ' scriptsSkipped/step=' + (perf.scriptsSkipped / steps).toFixed(0) +
                     ' lightSkipped=' + perf.lightSkipped +
+                    ' lightSame=' + perf.lightSame +
                     ' lightWrites=' + perf.lightWrites + ']' +
                     '  slowframes=' + slow + '  ' + mapInfo() +
                     '  keys=' + keys + ' lag=' + (keys ? keyLag / keys : 0).toFixed(0) + '/' + keyLagMax.toFixed(0) + 'ms' +
@@ -3542,7 +4109,7 @@
                 }
                 perf.steps = perf.frames = 0;
                 perf.culledEv = perf.seenEv = perf.culledSpr = perf.refreshSkipped = 0;
-                perf.lightMs = perf.lightSkipped = perf.lightWrites = perf.staleStarts = perf.scriptsSkipped = 0;
+                perf.lightMs = perf.lightSkipped = perf.lightSame = perf.lightWrites = perf.staleStarts = perf.scriptsSkipped = 0;
                 // Sampled once per window rather than per sprite per frame.
                 try {
                     var evs = ($gameMap && $gameMap.events && $gameMap.events()) || [];
