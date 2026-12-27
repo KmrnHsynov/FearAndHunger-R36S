@@ -133,6 +133,12 @@
         // TerraxLighting work that changes nothing on screen (section 6). 0 leaves the
         // plugin exactly as shipped.
         eventOpt:    process.env.FNH_EVENT_OPT !== '0',
+        // Map steps: no work for events that stand still and for sprites that are not
+        // drawn this step or are outside the view. See 5b and 5c.
+        restOpt:     process.env.FNH_REST_OPT !== '0',
+        // Pictures a second in menus and on the title. The game still runs 60 steps a
+        // second there. 0 draws after every step.
+        menuFps:     parseInt(process.env.FNH_MENU_FPS || '30', 10),
         // Passes over the whole screen that change nothing in the picture are left out:
         // see installFewerPasses. 0 draws them all.
         gpuOpt:      process.env.FNH_GPU_OPT !== '0',
@@ -756,6 +762,9 @@
         // 5a. Cap the fixed timestep's catch up.
         if (CFG.maxSteps > 0 && typeof SceneManager !== 'undefined' &&
                 typeof SceneManager._accumulator === 'number') {
+            // Menus and the title hardly move, but were drawn after every step: with
+            // nothing happening the GPU was 91% busy and the handheld at 85 C.
+            var menuSteps = CFG.menuFps > 0 ? Math.round(60 / CFG.menuFps) : 1, undrawn = 0;
             SceneManager.updateMain = function () {
                 var newTime = this.getTimeInMs();
                 var frameTime = (newTime - this._currentTime) / 1000;
@@ -767,8 +776,10 @@
                     // Only the last step before the render is ever seen. Code that only
                     // draws (the light mask, section 6) skips the steps before it. A scene
                     // change draws regardless: Scene_Map.terminate snapshots the map.
+                    // So does the start of a fight, two steps in.
                     drawThisStep = steps + 1 >= CFG.maxSteps ||
-                        this._accumulator - this._dt < this._dt || this.isSceneChanging();
+                        this._accumulator - this._dt < this._dt || this.isSceneChanging() ||
+                        !!this._scene && this._scene._encounterEffectDuration > 0;
                     this.updateInputData();
                     this.changeScene();
                     this.updateScene();
@@ -794,14 +805,19 @@
                 // 140 times a second against 60 logic steps, so up to half the frames
                 // drawn were copies of the one before: nothing in MV moves outside a
                 // logic step. Those are skipped, and the canvas keeps the last frame.
-                if (steps > 0 || CFG.renderIdle) {
+                undrawn += steps;
+                var wait = undrawn < menuSteps && !(this._scene instanceof Scene_Map) &&
+                    !(this._scene instanceof Scene_Battle);
+                if ((steps > 0 && !wait) || CFG.renderIdle) {
+                    undrawn = 0;
                     var fc = Graphics.frameCount;
                     this.renderScene();
                     Graphics.frameCount = fc;   // counted per step above
                 }
                 this.requestUpdate();
             };
-            log('timestep capped at ' + CFG.maxSteps + ' logic step(s) per rendered frame');
+            log('timestep capped at ' + CFG.maxSteps + ' logic step(s) per rendered frame' +
+                (menuSteps > 1 ? ', menus drawn every ' + menuSteps + ' steps' : ''));
         } else if (CFG.maxSteps > 0) {
             log('no fixed timestep plugin here, SceneManager left alone');
         }
@@ -838,11 +854,52 @@
         //
         // A sprite outside the view has nothing to show. The only states that outlive
         // the view are a requested animation and a balloon, so those keep updating.
+        //
+        // With FNH_REST_OPT, a sprite without an animation or a balloon also does nothing
+        // - on a step that is not drawn: its update only copies what the character is now;
+        // - while its character has no picture;
+        // - outside the view itself, not just a screen away, once its picture is loaded and
+        //   on the GPU. Those are marked as used, so that they stay there.
         if (CFG.cull >= 2 && typeof Sprite_Character !== 'undefined') {
             var _spriteUpdate = Sprite_Character.prototype.update;
+            var restingSprites = CFG.restOpt && engineRest !== null && engineRest.sprites.every(unchanged);
+            // These stand 622 pixels tall: their tops show while they are over a screen away.
+            var TALL = /^\$(?:old_guardian|mechanism_of_depth|elevator|cross3)/, tall = {};
+            var isTall = function (name) {
+                var t = tall[name];
+                return t === undefined ? (tall[name] = TALL.test(name)) : t;
+            };
+            // How far a shaken screen can show more than the view, and some to spare.
+            var MARGIN = 96;
+            var unseen = function (sprite, c) {
+                var tile = c._tileId, map = $gameMap;
+                if (sprite._tileId !== tile || sprite._characterName !== c._characterName ||
+                        sprite._characterIndex !== c._characterIndex || sprite._tilesetId !== map._tilesetId) return false;
+                if (tile === 0 && c._characterName === '') return true;
+                if ($dataMap.scrollType || $gameScreen._zoomScale !== 1 || c._jumpCount > 0) return false;
+                var bitmap = sprite.bitmap, tw = map.tileWidth(), th = map.tileHeight();
+                if (!bitmap || !bitmap.isReady()) return false;
+                var w = sprite.patternWidth() / 2 + MARGIN, h = sprite.patternHeight() + MARGIN;
+                var x = (c._realX - map._displayX) * tw + tw / 2, y = (c._realY - map._displayY) * th + th;
+                if (x + w >= 0 && x - w <= Graphics.width && y + MARGIN >= 0 && y - h <= Graphics.height) return false;
+                var base = sprite.texture.baseTexture, r = Graphics._renderer;
+                if (!base || !r || !r.textureGC || !base._glTextures[r.CONTEXT_UID]) return false;
+                base.touched = r.textureGC.count;
+                bitmap.touch();
+                return true;
+            };
             Sprite_Character.prototype.update = function () {
                 var c = this._character;
-                if (c && $gameMap && !near(c) && !c.animationId() && !c.balloonId() &&
+                if (restingSprites && c && $gameMap && !c._animationId && !c._balloonId && !c._animationPlaying &&
+                        !c._balloonPlaying && !this._animationSprites.length && !this._balloonSprite) {
+                    if (!drawThisStep) return;
+                    if (unseen(this, c)) {
+                        perf.culledSpr++;
+                        this.visible = false;
+                        return;
+                    }
+                }
+                if (c && $gameMap && !near(c) && !isTall(c._characterName) && !c.animationId() && !c.balloonId() &&
                         !this.isAnimationPlaying() && !this.isBalloonPlaying()) {
                     perf.culledSpr++;
                     // PIXI 4 does not cull: a visible sprite gets a transform, a sort and
@@ -854,7 +911,17 @@
                 }
                 return _spriteUpdate.apply(this, arguments);
             };
-            log('off screen sprite updates skipped');
+            log('off screen sprite updates skipped' + (restingSprites ? ', and those not drawn' : ''));
+        }
+
+        // The tilemap sorts all its sprites before every picture. Mostly they are in order.
+        if (CFG.restOpt && typeof Tilemap !== 'undefined' && Tilemap.prototype._sortChildren) {
+            var _sortChildren = Tilemap.prototype._sortChildren;
+            Tilemap.prototype._sortChildren = function () {
+                for (var i = 1, list = this.children; i < list.length; i++) {
+                    if (!(this._compareChildOrder(list[i - 1], list[i]) <= 0)) return _sortChildren.call(this);
+                }
+            };
         }
 
         // 5c. Off screen event logic.
@@ -886,11 +953,33 @@
                 if (ev.animationId() || ev.balloonId()) { keep.anim++; return true; }
                 return false;
             };
+            // Most events never move, on screen or off. For one that stands still, with no
+            // step animation, script or chase going on, the update of the engine and of
+            // the plugins that extend it comes down to two counters.
+            var ECP = typeof Yanfly !== 'undefined' && Yanfly.ECP, E = Game_Event.prototype;
+            var restingEvents = CFG.restOpt && engineRest !== null && !!ECP &&
+                ECP.Game_Event_update === engineRest.eventUpdate &&
+                /^function\s*\(\)\s*\{\s*Yanfly\.ECP\.Game_Event_update\.call\(this\);\s*this\.updateAlert\(\);\s*this\.updateReturnPhase\(\);\s*\}$/.test(E.update) &&
+                /^function\s*\(\)\s*\{\s*if \(this\.preventSelfMovement\(\)\) return;/.test(E.updateSelfMovement) &&
+                /^function\s*\(\)\s*\{\s*if \(this\._moveType === 0\) return true;/.test(E.preventSelfMovement) &&
+                engineRest.events.every(unchanged);
+            var atRest = function (ev) {
+                return ev._moveType === 0 && !ev._moveRouteForcing && ev._trigger < 3 && !ev._interpreter &&
+                    !ev._locked && !ev._starting && !ev._stepAnime &&
+                    (ev._pattern < 3 ? ev._pattern : 1) === ev._originalPattern &&
+                    ev._realX === ev._x && ev._realY === ev._y && ev._jumpCount === 0 &&
+                    ev._animationCount < (9 - ev._moveSpeed) * 3 &&
+                    !ev._chasePlayer && !ev._fleePlayer && !ev._alertPlayer && !ev._returnPhase;
+            };
             Game_Map.prototype.updateEvents = function () {
                 var evs = this.events();
                 for (var i = 0; i < evs.length; i++) {
                     var ev = evs[i];
-                    if (needsUpdate(ev)) {
+                    if (restingEvents && atRest(ev)) {
+                        ev._stopCount++;
+                        if (!ev._erased) ev._alertLock--;
+                        perf.culledEv++;
+                    } else if (needsUpdate(ev)) {
                         ev.update();
                     } else {
                         ev._stopCount++;
@@ -905,7 +994,7 @@
                     ce[j].update();
                 }
             };
-            log('off screen event updates skipped');
+            log('off screen event updates skipped' + (restingEvents ? ', and those of events that stand still' : ''));
         }
 
         // 5d. Page condition refreshes.
@@ -1016,9 +1105,36 @@
     // so a plugin that wraps or replaces one still does.
     //-------------------------------------------------------------------------
     var engineNear = null;      // what isNearTheScreen is made of, before any plugin
+    var engineRest = null;      // and what 5b and 5c leave out for things at rest
+    var unchanged = function (e) { return e[0][e[1]] === e[2]; };
     function installEventWork() {
         if (typeof Game_Interpreter === 'undefined' || typeof Game_Actor === 'undefined' ||
                 !Game_Interpreter.requestImages) return;
+
+        if (typeof Sprite_Character !== 'undefined') {
+            var originals = function (list) {
+                var out = [];
+                list.forEach(function (e) {
+                    e[1].split(' ').forEach(function (k) { out.push([e[0], k, e[0][k]]); });
+                });
+                return out;
+            };
+            engineRest = {
+                eventUpdate: Game_Event.prototype.update,
+                events: originals([
+                    [Game_CharacterBase.prototype, 'update updateStop updateAnimation updateAnimationCount animationWait ' +
+                        'realMoveSpeed isDashing isMoving isJumping isStopping hasStepAnime pattern'],
+                    [Game_Character.prototype, 'update updateStop'],
+                    [Game_Event.prototype, 'updateStop isOriginalPattern checkEventTriggerAuto isMoving isJumping isStopping ' +
+                        'updateAnimation updateAnimationCount animationWait realMoveSpeed isDashing hasStepAnime pattern']]),
+                sprites: originals([
+                    [Sprite_Character.prototype, 'update updateVisibility updateBitmap isImageChanged updateFrame ' +
+                        'updateTileFrame updateCharacterFrame updatePosition updateAnimation updateBalloon updateOther ' +
+                        'setupAnimation setupBalloon patternWidth patternHeight'],
+                    [Sprite_Base.prototype, 'update updateVisibility updateAnimationSprites'],
+                    [Sprite.prototype, 'update']])
+            };
+        }
 
         engineNear = [];
         [[Game_CharacterBase.prototype, 'isNearTheScreen scrolledX scrolledY'],
@@ -1473,16 +1589,29 @@
         var starting = function (ev) {
             return ev._starting === undefined || ev.isStarting !== _isStarting ? ev.isStarting() : ev._starting;
         };
+        // Only Game_Event.start raises the flag, so once no event had it, none has until
+        // the next start. A new map or a loaded game has a new list of events.
+        var noneStarting = null, _start = Game_Event.prototype.start;
+        if (CFG.restOpt) {
+            Game_Event.prototype.start = function () {
+                noneStarting = null;
+                return _start.apply(this, arguments);
+            };
+        }
         M.isAnyEventStarting = function () {
             if (this.events !== _mapEvents) return _anyStarting.call(this);
-            for (var i = 0, evs = this._events; i < evs.length; i++) {
+            var evs = this._events;
+            if (noneStarting === evs) return false;
+            for (var i = 0; i < evs.length; i++) {
                 if (evs[i] && starting(evs[i])) return true;
             }
+            if (CFG.restOpt) noneStarting = evs;
             return false;
         };
         var _setupStarting = M.setupStartingMapEvent;
         M.setupStartingMapEvent = function () {
             if (this.events !== _mapEvents) return _setupStarting.call(this);
+            if (noneStarting === this._events) return false;
             for (var i = 0, evs = this._events; i < evs.length; i++) {
                 var event = evs[i];
                 if (event && starting(event)) {
@@ -1493,6 +1622,20 @@
             }
             return false;
         };
+        // The engine looks through all common events for the autorun ones on every step.
+        var _setupAutorun = M.setupAutorunCommonEvent, autorunOf = null, autorun = [];
+        if (CFG.restOpt) {
+            M.setupAutorunCommonEvent = function () {
+                if (autorunOf !== $dataCommonEvents) {
+                    autorunOf = $dataCommonEvents;
+                    autorun = $dataCommonEvents.filter(function (e) { return e && e.trigger === 1; });
+                }
+                for (var i = 0; i < autorun.length; i++) {
+                    if ($gameSwitches.value(autorun[i].switchId)) return _setupAutorun.call(this);
+                }
+                return false;
+            };
+        }
         M.fnhStarting = starting;
         M.eventsXy = function (x, y) {
             if (this.events !== _mapEvents) return _eventsXy.call(this, x, y);

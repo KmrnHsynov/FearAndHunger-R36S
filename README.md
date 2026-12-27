@@ -25,7 +25,7 @@ Frame rate on the device's screen (the target is 30):
 - The later areas with fog and screen effects: 30–45 fps. Ten maps too slow for the screen
   effects are drawn without them.
 - Fights: 33–47 fps, with a slower second or two as each fight starts.
-- Menus: 47–58 fps.
+- Menus: 30 fps, on purpose, to keep the handheld cool.
 
 Maps, fights and menus were measured over a 74-minute session. The later areas and some of
 the fights were measured in short test runs only.
@@ -139,6 +139,8 @@ back. The file has one `KEY=VALUE` per line, and it explains each one.
 | Event pages are refreshed at most every 250 ms (an event about to start is always up to date) | `FNH_REFRESH_MS=0` |
 | Event scripts whose run would change nothing are skipped | `FNH_EVENT_OPT=0` |
 | The light mask is drawn only for frames that are shown; the lighting plugin's text parsing is cached | `FNH_LIGHT_OPT=0` |
+| Events that stand still, sprites outside the view and sprites on a step that is not drawn are not updated: about 12–20% less work per picture on the busy maps | `FNH_REST_OPT=0` |
+| Menus and the title are drawn 30 times a second instead of 60. The game still reacts 60 times a second; the graphics chip's load halves and the handheld stays cooler | `FNH_MENU_FPS=0` |
 | All lights drawn in one pass by the graphics chip, at half resolution (at most 5 of 255 different), instead of one by one on a canvas that is then copied | `FNH_LIGHT_GL=0`, `FNH_LIGHT_SCALE=1` |
 | Window backgrounds are painted once and shared | `FNH_WINDOW_OPT=0` |
 | The tilemap uses 2 textures instead of 4; the last scene's textures are released when a new scene starts | `FNH_MEM_OPT=0` |
