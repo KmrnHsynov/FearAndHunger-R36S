@@ -553,10 +553,10 @@
 
         // The rest of a save is LZString.compressToBase64 on ~2 MB of JSON: 0.46 s on a
         // desktop, so ~10 s here. The game's LZString 1.3.x builds every phrase as a new
-        // string and hashes it, once per input character. The same LZW walk over a trie
-        // keyed by character codes emits the same bits 6-8x faster, and the base64 step
+        // string and hashes it, once per input character. The same LZW walk over numbers
+        // in typed arrays emits the same bits many times faster, and the base64 step
         // is plain base64 of those 16-bit words, which Node does natively. Both were
-        // checked byte for byte against the original on every save and 10,000 random
+        // checked byte for byte against the original on every save and 6,000 random
         // inputs, and are checked again here at boot against whatever LZString the game
         // shipped: any difference and the original stays.
         if (CFG.fastSave && typeof LZString !== 'undefined' && LZString.compress && LZString.compressToBase64) {
@@ -3739,75 +3739,123 @@
         var NodeBuffer = typeof Buffer !== 'undefined' ? Buffer : null;
         try { if (!NodeBuffer) NodeBuffer = require('buffer').Buffer; } catch (e) {}
 
-        // LZString 1.3.x compress(), walking a trie of character codes instead of
-        // building and hashing a string per phrase. Same dictionary, same bits.
-        var trieCompress = function (input) {
-            var root = new Map();
-            var dictSize = 3, numBits = 2, enlargeIn = 2;
-            var val = 0, pos = 0, out = [], parts = [], cur = null;
-            var bits = function (value, count) {
-                for (var t = 0; t < count; t++) {
-                    val = (val << 1) | (value & 1);
-                    value >>= 1;
-                    if (pos === 15) {
-                        pos = 0;
-                        out.push(val);
-                        val = 0;
-                        if (out.length === 8192) { parts.push(String.fromCharCode.apply(null, out)); out = []; }
-                    } else {
-                        pos++;
+        // LZString 1.3.x compress(): the same dictionary and the same bits, but a phrase
+        // is a number (the phrase it extends) and a character, looked up in a hash table,
+        // instead of a string of its own. An entry is two numbers side by side, so that
+        // looking at one costs a single trip to memory: the phrase in 24 bits and the
+        // character's low byte, then the entry's own number and the high byte.
+        var phrasesOf = function (input) {
+            var len = input.length, size = 4096, i, h, a, b;
+            while (size < len >> 3) size <<= 1;
+            var mask = size - 1, used = 0, table = new Int32Array(size * 2);
+            var single = new Int32Array(65536), unsent = new Uint8Array(65536);     // per character
+            // What to write: a phrase's number, or ~character the first time one is used.
+            var codes = new Int32Array((len >> 3) + 1024), n = 0;
+            var dictSize = 3, cur = 0, curChar = -1;
+            for (i = 0; i < len; i++) {
+                var c = input.charCodeAt(i), s = single[c];
+                if (s === 0) { s = single[c] = dictSize++; unsent[c] = 1; }
+                if (cur === 0) { cur = s; curChar = c; continue; }
+                a = cur | c << 24;
+                b = c >> 8 << 24;
+                h = Math.imul(a, 0x9E3779B1) ^ b;
+                h = (h ^ h >>> 15) & mask;
+                var e = table[h * 2 + 1];
+                while (e !== 0 && (table[h * 2] !== a || (e & 0xFF000000) !== b)) {
+                    h = h + 1 & mask;
+                    e = table[h * 2 + 1];
+                }
+                if (e !== 0) { cur = e & 0xFFFFFF; curChar = -1; continue; }
+                if (n === codes.length) { var longer = new Int32Array(n * 2); longer.set(codes); codes = longer; }
+                if (curChar >= 0 && unsent[curChar] === 1) { codes[n++] = ~curChar; unsent[curChar] = 0; } else codes[n++] = cur;
+                table[h * 2] = a;
+                table[h * 2 + 1] = dictSize++ | b;
+                if (dictSize > 0xFFFFFF) return null;
+                if (++used * 4 > size * 3) {
+                    var old = table;
+                    size *= 2;
+                    mask = size - 1;
+                    table = new Int32Array(size * 2);
+                    for (var j = 0; j < old.length; j += 2) {
+                        if (old[j + 1] === 0) continue;
+                        h = Math.imul(old[j], 0x9E3779B1) ^ (old[j + 1] & 0xFF000000);
+                        h = (h ^ h >>> 15) & mask;
+                        while (table[h * 2 + 1] !== 0) h = h + 1 & mask;
+                        table[h * 2] = old[j];
+                        table[h * 2 + 1] = old[j + 1];
                     }
                 }
-            };
-            var emit = function (node) {
-                if (node.n) {
-                    if (node.c < 256) { bits(0, numBits); bits(node.c, 8); }
-                    else { bits(1, numBits); bits(node.c, 16); }
+                cur = s;
+                curChar = c;
+            }
+            if (cur !== 0) {
+                if (n === codes.length) { var last = new Int32Array(n + 1); last.set(codes); codes = last; }
+                codes[n++] = curChar >= 0 && unsent[curChar] === 1 ? ~curChar : cur;
+            }
+            return codes.subarray(0, n);
+        };
+        // The 16-bit words compress() returns, as bytes, high byte first. Numbers go in
+        // lowest bit first, with one bit more each time the dictionary has doubled.
+        var pack = function (codes) {
+            var n = codes.length, out = new Uint8Array(n * 5 + 16), pos = 0, acc = 0, left = 8;
+            var numBits = 2, enlargeIn = 2, value, count, extra, extraBits;
+            for (var i = 0; i <= n; i++) {
+                extraBits = 0;
+                extra = 0;
+                value = i < n ? codes[i] : 2;           // 2 ends it
+                count = numBits;
+                if (value < 0) {
+                    extra = ~value;
+                    extraBits = extra < 256 ? 8 : 16;
+                    value = extra < 256 ? 0 : 1;
+                }
+                for (;;) {
+                    while (count > 0) {
+                        acc = acc << 1 | value & 1;
+                        value >>= 1;
+                        count--;
+                        if (--left === 0) { out[pos++] = acc; acc = 0; left = 8; }
+                    }
+                    if (extraBits === 0) break;
+                    value = extra;
+                    count = extraBits;
+                    extraBits = 0;
                     if (--enlargeIn === 0) { enlargeIn = 1 << numBits; numBits++; }
-                    node.n = false;
-                } else {
-                    bits(node.v, numBits);
                 }
                 if (--enlargeIn === 0) { enlargeIn = 1 << numBits; numBits++; }
-            };
-            for (var i = 0, len = input.length; i < len; i++) {
-                var cc = input.charCodeAt(i);
-                var single = root.get(cc);
-                if (!single) { single = { v: dictSize++, k: null, n: true, c: cc }; root.set(cc, single); }
-                if (cur === null) { cur = single; continue; }
-                var next = cur.k !== null ? cur.k.get(cc) : undefined;
-                if (next !== undefined) { cur = next; continue; }
-                emit(cur);
-                if (cur.k === null) cur.k = new Map();
-                cur.k.set(cc, { v: dictSize++, k: null, n: false, c: -1 });
-                cur = single;
             }
-            if (cur !== null) emit(cur);
-            bits(2, numBits);
-            for (;;) {
-                val = val << 1;
-                if (pos === 15) { out.push(val); break; }
-                pos++;
+            // The word it is in is filled up, a whole empty one if it had just begun.
+            do {
+                acc <<= 1;
+                if (--left === 0) { out[pos++] = acc; acc = 0; left = 8; }
+            } while (left !== 8 || pos & 1);
+            return out.subarray(0, pos);
+        };
+        // The original keeps its dictionary in a plain object, where a phrase
+        // "__proto__" cannot be stored. Its output for such input differs, so it
+        // gets the original.
+        var fits = function (input) {
+            return typeof input === 'string' && input.indexOf('__proto__') === -1;
+        };
+        var fastCompress = function (input) {
+            var codes = fits(input) ? phrasesOf(input) : null;
+            if (codes === null) return origCompress.apply(LZString, arguments);
+            var bytes = pack(codes), parts = [], out = [];
+            for (var i = 0; i < bytes.length; i += 2) {
+                out.push(bytes[i] << 8 | bytes[i + 1]);
+                if (out.length === 8192) { parts.push(String.fromCharCode.apply(null, out)); out = []; }
             }
             parts.push(String.fromCharCode.apply(null, out));
             return parts.join('');
-        };
-        var fastCompress = function (input) {
-            // The original keeps its dictionary in a plain object, where a phrase
-            // "__proto__" cannot be stored. Its output for such input differs, so it
-            // gets the original.
-            if (typeof input !== 'string' || input.indexOf('__proto__') !== -1) {
-                return origCompress.apply(LZString, arguments);
-            }
-            return trieCompress(input);
         };
         // compressToBase64 in 1.3.x is standard padded base64 of the 16-bit words
         // compress() returns, high byte first.
         var fastBase64 = function (input) {
             if (input == null) return '';
-            var b = NodeBuffer.from(LZString.compress(input), 'utf16le');
-            b.swap16();
-            return b.toString('base64');
+            var codes = fits(input) ? phrasesOf(input) : null;
+            if (codes === null) return origBase64.apply(LZString, arguments);
+            var b = pack(codes);
+            return NodeBuffer.from(b.buffer, b.byteOffset, b.length).toString('base64');
         };
 
         // Check against the LZString the game shipped before trusting either.
@@ -3832,7 +3880,29 @@
             log('LZString: self test failed, saves use the original');
             return;
         }
-        log('LZString: trie compressor and ' + base64 + ' for saves');
+        log('LZString: fast compressor and ' + base64 + ' for saves');
+
+        // V8 runs new code slowly until it has seen enough of it, and forgets code that has
+        // not run for a while: the first save of a session, often the only one, took 1.1 s
+        // to compress instead of 0.45. So while the save screen is up, compress some text
+        // for nothing, a little between frames, until it goes fast.
+        if (typeof Scene_Save === 'undefined' || !Scene_Save.prototype.start) return;
+        var _start = Scene_Save.prototype.start, PIECE = 12000;
+        Scene_Save.prototype.start = function () {
+            var scene = this, text = '', round = 0;
+            var warm = function () {
+                try {
+                    if (SceneManager._scene !== scene || round >= 60) return;
+                    if (!text) text = JSON.stringify($dataSystem);
+                    var at = round * PIECE % Math.max(1, text.length - PIECE);
+                    pack(phrasesOf(text.substr(at, PIECE)));
+                    round++;
+                    setTimeout(warm, 15);
+                } catch (e) { log('LZString: not warmed up, ' + e); }
+            };
+            setTimeout(warm, 50);
+            return _start.apply(this, arguments);
+        };
     }
 
     //-------------------------------------------------------------------------
